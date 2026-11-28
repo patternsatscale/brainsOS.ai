@@ -41,7 +41,7 @@
     "muse-glimmer": "toolCalling",
     "gemma4-MOE": "toolCalling"
   },
-  "security.workspace.trust.enabled": true,
+  "security.workspace.trust.enabled": false,
   "http.proxyStrictSSL": true,
   "telemetry.telemetryLevel": "off",
   "workbench.startupEditor": "none",

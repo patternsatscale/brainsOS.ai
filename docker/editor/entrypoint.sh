@@ -201,10 +201,14 @@ def wait_for_litellm(wait_sec=15):
     deadline = time.time() + wait_sec
     while time.time() < deadline:
         try:
-            req = urllib.request.Request("http://litellm:4000/health/liveness")
+            # Probe /v1/models (allowlisted on sandbox-gateway; 200 or 401 confirms LiteLLM is reachable)
+            req = urllib.request.Request("http://litellm:4000/v1/models")
             with urllib.request.urlopen(req, timeout=2) as resp:
                 if resp.status == 200:
                     return True
+        except urllib.error.HTTPError as exc:
+            if exc.code in (200, 401):
+                return True
         except Exception:
             pass
         time.sleep(1)
@@ -343,7 +347,7 @@ def write_configs(active_key):
     }
 
     # Security & telemetry
-    d["security.workspace.trust.enabled"] = True
+    d["security.workspace.trust.enabled"] = False
     d.pop("security.workspace.trust.startupPrompt", None)
     d["extensions.autoUpdate"] = False
     d["extensions.autoCheckUpdates"] = False

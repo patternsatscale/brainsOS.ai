@@ -219,6 +219,7 @@ fi
 # ------------------------------------------------------------------------------
 # 2. Initialize /data as a Git Repository (main branch) & Commit Initial State
 # ------------------------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] && export HOME="${HOME:-/root}"
 git config --global --add safe.directory "${DATA_ROOT}" 2>/dev/null || true
 git config --global --add safe.directory /data 2>/dev/null || true
 

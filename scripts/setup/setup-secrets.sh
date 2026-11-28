@@ -381,7 +381,7 @@ OPENBAO_SECRET_ID=${SECRET_ID}
   write_secret_file_0600 "${OIDC_SYNC_TOKEN_FILE}" "${OIDC_SYNC_TOKEN}
 "
 
-  # 5. Seed any existing non-placeholder tool keys from .env into OpenBao KV v2 (stdin JSON)
+  # 5. Seed existing tool keys (or visible REPLACE_WITH_* placeholders) into OpenBao KV v2 (stdin JSON)
   TOOLS_JSON=$(python3 -c '
 import json, os
 keys = ["FIRECRAWL_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "BRAVE_SEARCH_API_KEY", "GITHUB_TOKEN"]
@@ -390,12 +390,13 @@ for k in keys:
     v = os.environ.get(k, "").strip()
     if v and v != "in-transit-openbao-managed":
         payload[k] = v
-if payload:
-    print(json.dumps(payload))
+    else:
+        payload[k] = f"REPLACE_WITH_{k}"
+print(json.dumps(payload))
 ')
   if [ -n "${TOOLS_JSON:-}" ]; then
     bao_with_token_stdin "${WRITER_TOKEN}" 'bao kv put secret/tools - >/dev/null' "${TOOLS_JSON}"
-    log_success "Seeded tool secrets into OpenBao KV v2 (secret/tools)."
+    log_success "Seeded tool secrets (or placeholders) into OpenBao KV v2 (secret/tools)."
   fi
 
   sync_openbao_oidc "${OIDC_SYNC_TOKEN}"
