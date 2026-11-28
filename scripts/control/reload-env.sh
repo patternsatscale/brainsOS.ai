@@ -914,7 +914,7 @@ op_u.save()
     -e AK_USER_SUB="${USER_SUB}" \
     -e AK_OWNER_ONLY="${OWNER_ONLY}" \
     "${AUTH_SERVER_CONTAINER}" ak shell -c '
-import json, os
+import json, os, re
 from authentik.outposts.models import Outpost
 from authentik.providers.proxy.models import ProxyProvider
 from authentik.providers.oauth2.models import OAuth2Provider
@@ -934,7 +934,7 @@ for o in Outpost.objects.all():
     o._config["authentik_host_browser"] = f"https://{domain}"
     o.save()
 
-proxy_redirects = "\n".join([
+proxy_redirects = "\n".join(re.escape(u) for u in [
     f"https://{domain}/outpost.goauthentik.io/callback?X-authentik-auth-callback=true",
     f"https://{domain}?X-authentik-auth-callback=true",
     "https://local.brainsos.ai/outpost.goauthentik.io/callback?X-authentik-auth-callback=true",
@@ -1115,6 +1115,7 @@ if [ -x "${REPO_ROOT}/scripts/setup/setup-litellm-sso.sh" ]; then
 fi
 
 if [ -x "${REPO_ROOT}/scripts/setup/setup-secrets.sh" ]; then
+  "${REPO_ROOT}/scripts/setup/setup-secrets.sh" || true
   "${REPO_ROOT}/scripts/setup/setup-secrets.sh" --sync-oidc || true
 fi
 

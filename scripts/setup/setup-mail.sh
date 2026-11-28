@@ -311,17 +311,20 @@ echo "$DOMAIN_JSON_CONTENT" > "$DOMAINS_DIR/brainsos.local.json"
 echo "$DOMAIN_JSON_CONTENT" > "$DOMAINS_DIR/default.json"
 
 # 3. Ensure Container Permissions
-# Postfix/Dovecot container runs as UID/GID 5000:5000; SnappyMail runs as www-data (UID 82 on Alpine)
+# Postfix/Dovecot container runs as UID/GID 5000:5000 (dovecot auth worker runs as egid=101); SnappyMail runs as www-data (UID 82 on Alpine)
 chown 5000:5000 "$MAIL_DIR" 2>/dev/null || true
 chmod 0750 "$MAIL_DIR" 2>/dev/null || true
 chown -R 5000:5000 "$VMAIL_DIR" "$CONFIG_DIR" 2>/dev/null || true
-find "$VMAIL_DIR" "$CONFIG_DIR" -type d -exec chmod 0750 {} + 2>/dev/null || true
-find "$VMAIL_DIR" "$CONFIG_DIR" -type f -exec chmod 0640 {} + 2>/dev/null || true
+find "$VMAIL_DIR" -type d -exec chmod 0750 {} + 2>/dev/null || true
+find "$VMAIL_DIR" -type f -exec chmod 0640 {} + 2>/dev/null || true
+chmod 0755 "$CONFIG_DIR" 2>/dev/null || true
+find "$CONFIG_DIR" -type f -exec chmod 0640 {} + 2>/dev/null || true
+chown 5000:101 "$CONFIG_DIR/users" "$CONFIG_DIR/sogo-proxy-passdb.conf" 2>/dev/null || true
 chown -R 82:82 "$SNAPPY_DIR" 2>/dev/null || true
 find "$SNAPPY_DIR" -type d -exec chmod 0750 {} + 2>/dev/null || true
 find "$SNAPPY_DIR" -type f -exec chmod 0640 {} + 2>/dev/null || true
 if docker image inspect alpine:latest >/dev/null 2>&1; then
-    docker run --rm -v "$MAIL_DIR:/mail" alpine sh -c "chown 5000:5000 /mail && chmod 0750 /mail && chown -R 5000:5000 /mail/vmail /mail/config && find /mail/vmail /mail/config -type d -exec chmod 0750 {} + && find /mail/vmail /mail/config -type f -exec chmod 0640 {} + && chown -R 82:82 /mail/snappymail && find /mail/snappymail -type d -exec chmod 0750 {} + && find /mail/snappymail -type f -exec chmod 0640 {} +" 2>/dev/null || true
+    docker run --rm -v "$MAIL_DIR:/mail" alpine sh -c "chown 5000:5000 /mail && chmod 0750 /mail && chown -R 5000:5000 /mail/vmail /mail/config && find /mail/vmail -type d -exec chmod 0750 {} + && find /mail/vmail -type f -exec chmod 0640 {} + && chmod 0755 /mail/config && find /mail/config -type f -exec chmod 0640 {} + && chown 5000:101 /mail/config/users /mail/config/sogo-proxy-passdb.conf && chown -R 82:82 /mail/snappymail && find /mail/snappymail -type d -exec chmod 0750 {} + && find /mail/snappymail -type f -exec chmod 0640 {} +" 2>/dev/null || true
 fi
 
 # 4. Build Mail Server Image (skipped during fast --accounts-only credential sync if image exists)

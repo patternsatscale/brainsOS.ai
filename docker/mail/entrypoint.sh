@@ -176,13 +176,16 @@ fi
 done
 
 chmod 0640 /etc/mail-brainsos/users /etc/mail-brainsos/sender_login
+chown 5000:101 /etc/mail-brainsos/users /etc/mail-brainsos/sogo-proxy-passdb.conf 2>/dev/null || true
 
-# Configure Postfix hostname, domain, loopback mynetworks & SASL sender/recipient restrictions (#388 / #401)
+# Configure Postfix hostname, domain, trusted SOGo proxy-auth relay IP & SASL sender/recipient restrictions (#388 / #401 / #425)
 DOMAINS_STR=$(IFS=', '; echo "${UNIQUE_DOMAINS[*]}")
+TRUSTED_SOGO_RELAY_IP="${TRUSTED_SOGO_RELAY_IP:-172.28.5.10}"
 postconf -e "myhostname = ${PRIMARY_LOCAL_DOMAIN}"
 postconf -e "mydomain = ${PRIMARY_LOCAL_DOMAIN}"
 postconf -e "virtual_mailbox_domains = ${DOMAINS_STR}"
-postconf -e "mynetworks = 127.0.0.0/8 [::1]/128"
+# Only loopback and the pinned SOGo webmail container IP (SOGo uses Authentik proxy auth without user passwords) may relay without SASL.
+postconf -e "mynetworks = 127.0.0.0/8 [::1]/128 ${TRUSTED_SOGO_RELAY_IP}/32"
 postconf -e "smtpd_sender_login_maps = lmdb:/etc/mail-brainsos/sender_login"
 postconf -e "smtpd_sender_restrictions = permit_mynetworks, reject_sender_login_mismatch"
 postconf -e "smtpd_recipient_restrictions = reject_non_fqdn_recipient, permit_mynetworks, reject_sender_login_mismatch, permit_sasl_authenticated, reject_unauth_destination, reject"

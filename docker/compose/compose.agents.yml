@@ -20,6 +20,11 @@ services:
     restart: unless-stopped
     cap_drop:
       - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
     pids_limit: 256
     security_opt:
       - "no-new-privileges:true"

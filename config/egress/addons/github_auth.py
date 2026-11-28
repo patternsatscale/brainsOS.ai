@@ -31,7 +31,12 @@ from mitmproxy import http
 logger = logging.getLogger("brainsos-egress-auth")
 
 DUMMY_PLACEHOLDER = "in-transit-openbao-managed"
+REPLACE_PREFIX = "REPLACE_WITH_"
 REDACTED_MARKER = "[INJECTED_OPENBAO_SECRET]"
+
+
+def _is_placeholder(val: str) -> bool:
+    return not val or val == DUMMY_PLACEHOLDER or val.startswith(REPLACE_PREFIX)
 
 CREDENTIAL_HOSTS: Dict[str, Tuple[str, str, str]] = {
     "api.github.com": ("GITHUB_TOKEN", "Authorization", "Bearer {val}"),
@@ -298,7 +303,7 @@ class OpenBaoEgressAddon:
                             loaded = {
                                 str(k): str(v)
                                 for k, v in raw.items()
-                                if v is not None and str(v).strip() and str(v).strip() != DUMMY_PLACEHOLDER
+                                if v is not None and not _is_placeholder(str(v).strip())
                             }
                 except urllib.error.HTTPError as exc:
                     if exc.code in (401, 403):
@@ -317,7 +322,7 @@ class OpenBaoEgressAddon:
                 "BRAVE_SEARCH_API_KEY",
             ):
                 val = (os.environ.get(env_key) or "").strip()
-                if val and val != DUMMY_PLACEHOLDER:
+                if not _is_placeholder(val):
                     loaded[env_key] = val
 
         self._secrets_cache = loaded

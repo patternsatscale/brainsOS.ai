@@ -219,6 +219,7 @@ fi
 # ------------------------------------------------------------------------------
 # 2. Initialize /data as a Git Repository (main branch) & Commit Initial State
 # ------------------------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] && export HOME="${HOME:-/root}"
 git config --global --add safe.directory "${DATA_ROOT}" 2>/dev/null || true
 git config --global --add safe.directory /data 2>/dev/null || true
 
@@ -484,11 +485,11 @@ PYEOF
 
   if [ -n "${GITEA_IP}" ]; then
     CLEAN_IP_URL="http://${GITEA_IP}:3000/${PRIMARY_USER}/${DEFAULT_REPO}.git"
-    git -C "${DATA_ROOT}" -c "credential.helper=store --file=${TMP_PUSH_CRED}" push -u "${CLEAN_IP_URL}" refs/heads/main:refs/heads/main refs/heads/initial-setup:refs/heads/initial-setup >/dev/null 2>&1 && PUSHED=true || true
+    git -c "safe.directory=${DATA_ROOT}" -C "${DATA_ROOT}" -c "credential.helper=store --file=${TMP_PUSH_CRED}" push -u "${CLEAN_IP_URL}" refs/heads/main:refs/heads/main refs/heads/initial-setup:refs/heads/initial-setup >/dev/null 2>&1 && PUSHED=true || true
   fi
   if [ "${PUSHED}" != "true" ]; then
     CLEAN_LOCAL_URL="http://127.0.0.1:${GITEA_HOST_PORT}/${PRIMARY_USER}/${DEFAULT_REPO}.git"
-    git -C "${DATA_ROOT}" -c "credential.helper=store --file=${TMP_PUSH_CRED}" push -u "${CLEAN_LOCAL_URL}" refs/heads/main:refs/heads/main refs/heads/initial-setup:refs/heads/initial-setup >/dev/null 2>&1 && PUSHED=true || true
+    git -c "safe.directory=${DATA_ROOT}" -C "${DATA_ROOT}" -c "credential.helper=store --file=${TMP_PUSH_CRED}" push -u "${CLEAN_LOCAL_URL}" refs/heads/main:refs/heads/main refs/heads/initial-setup:refs/heads/initial-setup >/dev/null 2>&1 && PUSHED=true || true
   fi
   rm -f "${TMP_PUSH_CRED}"
   trap - EXIT
