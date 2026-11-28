@@ -39,7 +39,7 @@ services:
       - AUTH_CUSTOM_CLIENT_SECRET=${AUTH_LANGFUSE_CLIENT_SECRET:?AUTH_LANGFUSE_CLIENT_SECRET must be set}
       - AUTH_CUSTOM_ISSUER=${AUTH_LANGFUSE_ISSUER:-https://${BRAINSOS_DOMAIN:-local.brainsos.ai}/application/o/langfuse}
       - AUTH_CUSTOM_NAME=brainsOS SSO
-      - AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING=false
+      - AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING=true
       - AUTH_CUSTOM_FETCH_USERINFO=true
       - AUTH_DISABLE_USERNAME_PASSWORD=true
       # ClickHouse OLAP Analytics Store
@@ -82,6 +82,8 @@ services:
       - LANGFUSE_INIT_USER_PASSWORD=${LANGFUSE_INIT_USER_PASSWORD:-${BRAINSOS_ADMIN_PASSWORD:?BRAINSOS_ADMIN_PASSWORD or LANGFUSE_INIT_USER_PASSWORD must be set}}
       # Outbound LLM Connection Whitelist
       - LANGFUSE_LLM_CONNECTION_WHITELISTED_HOST=proxy.brainsos.local,api.terrastella.brainsos.local,api.marvin.brainsos.local,api.bawtford.brainsos.local,api.cindypawford.brainsos.local,host.docker.internal,litellm,localhost
+    volumes:
+      - ${BRAINSOS_CONTROL_PLANE_DIR:-${BRAINSOS_DATA_DIR:-../../data}/control_plane}/caddy_root.crt:/etc/ssl/caddy/root.crt:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
       - "litellm:host-gateway"
@@ -166,6 +168,8 @@ services:
       - LANGFUSE_S3_MEDIA_UPLOAD_PREFIX=media/
       # Outbound LLM Connection Whitelist
       - LANGFUSE_LLM_CONNECTION_WHITELISTED_HOST=proxy.brainsos.local,api.terrastella.brainsos.local,api.marvin.brainsos.local,api.bawtford.brainsos.local,api.cindypawford.brainsos.local,host.docker.internal,litellm,localhost
+    volumes:
+      - ${BRAINSOS_CONTROL_PLANE_DIR:-${BRAINSOS_DATA_DIR:-../../data}/control_plane}/caddy_root.crt:/etc/ssl/caddy/root.crt:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
       - "litellm:host-gateway"

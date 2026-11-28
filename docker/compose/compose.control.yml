@@ -160,6 +160,15 @@ services:
           - brainsos-litellm
           - brainsos-infra-litellm
           - brainsos-control-litellm
+      brainsos-ide-net:
+        ipv4_address: ${SANDBOX_GATEWAY_IDE_IP:-172.28.6.13}
+        aliases:
+          - sandbox-gateway
+          - brainsos-sandbox-gateway
+          - litellm
+          - brainsos-litellm
+          - brainsos-infra-litellm
+          - brainsos-control-litellm
     logging: *default-logging
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 4000 && nc -z 127.0.0.1 4318"]
@@ -173,6 +182,7 @@ services:
     image: quay.io/openbao/openbao:${OPENBAO_IMAGE_TAG:-2.2.0}
     container_name: brainsos-control-secrets
     restart: unless-stopped
+    user: "100:1000"
     cap_drop:
       - ALL
     security_opt:

@@ -92,7 +92,12 @@ setup_langfuse() {
   log_info "Configuring Langfuse v4.58.0 distributed observability environment..."
 
   mkdir -p "${EFFECTIVE_TELEMETRY_DIR}" "${LANGFUSE_DB_DATA_DIR}" "${LANGFUSE_CLICKHOUSE_DATA_DIR}" "${LANGFUSE_REDIS_DATA_DIR}" "${LANGFUSE_MINIO_DATA_DIR}"
-  chmod 750 "${EFFECTIVE_TELEMETRY_DIR}" "${LANGFUSE_DB_DATA_DIR}" "${LANGFUSE_CLICKHOUSE_DATA_DIR}" "${LANGFUSE_MINIO_DATA_DIR}" "${LANGFUSE_REDIS_DATA_DIR}" 2>/dev/null || true
+  chmod 755 "${EFFECTIVE_TELEMETRY_DIR}" 2>/dev/null || true
+  chmod 750 "${LANGFUSE_DB_DATA_DIR}" "${LANGFUSE_CLICKHOUSE_DATA_DIR}" "${LANGFUSE_MINIO_DATA_DIR}" "${LANGFUSE_REDIS_DATA_DIR}" 2>/dev/null || true
+  if [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -eq 0 ]; then
+    chown -R 101:101 "${LANGFUSE_CLICKHOUSE_DATA_DIR}" 2>/dev/null || true
+    chown -R 65532:65532 "${LANGFUSE_MINIO_DATA_DIR}" 2>/dev/null || true
+  fi
 
   if [ ! -f "${LANGFUSE_ENV_FILE}" ]; then
     log_info "Creating ${LANGFUSE_ENV_FILE} from template..."

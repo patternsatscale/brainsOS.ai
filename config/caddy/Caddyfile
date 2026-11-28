@@ -983,6 +983,7 @@ import tls_policy.caddy
 			import authentik_admin_forward_auth
 			uri strip_prefix /efw
 			reverse_proxy tool-egress-web:8081 {
+				header_up Host 127.0.0.1:8081
 				header_up Authorization "Bearer {$TOOL_EGRESS_WEB_PASSWORD:}"
 				header_down -x-frame-options
 				header_down -content-security-policy

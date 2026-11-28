@@ -88,7 +88,7 @@ mkdir -p "${OPENBAO_DIR}" "${OPENBAO_TLS_DIR}" "${APPROLE_DIR}"
 chmod 700 "${OPENBAO_DIR}"
 chmod 750 "${OPENBAO_TLS_DIR}" "${APPROLE_DIR}"
 if [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -eq 0 ]; then
-  chown -R 100:1000 "${OPENBAO_DIR}" 2>/dev/null || true
+  chown -R 100:1000 "${OPENBAO_DIR}" "${OPENBAO_TLS_DIR}" 2>/dev/null || true
 fi
 
 ensure_openbao_tls() {
@@ -185,11 +185,11 @@ if [ "${READY}" != "true" ]; then
 fi
 
 is_initialized() {
-  docker exec "${CONTAINER_NAME}" sh -c 'BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao status -format=json' 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('initialized', False))" 2>/dev/null | grep -qi "true"
+  docker exec "${CONTAINER_NAME}" sh -c 'BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao status -format=json || true' 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('initialized', False))" 2>/dev/null | grep -qi "true"
 }
 
 is_sealed() {
-  docker exec "${CONTAINER_NAME}" sh -c 'BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao status -format=json' 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('sealed', True))" 2>/dev/null | grep -qi "true"
+  docker exec "${CONTAINER_NAME}" sh -c 'BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao status -format=json || true' 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('sealed', True))" 2>/dev/null | grep -qi "true"
 }
 
 # Execute `bao` command inside container passing token strictly via stdin (zero docker exec -e argv exposure)
