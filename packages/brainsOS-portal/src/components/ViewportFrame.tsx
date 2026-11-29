@@ -278,6 +278,15 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
                     doc.documentElement.setAttribute('data-theme', 'dark');
                     doc.documentElement.style.colorScheme = 'dark';
                     doc.body?.classList.add('dark');
+                    if (key === 'secrets' && !doc.getElementById('brainsos-openbao-dark')) {
+                      const style = doc.createElement('style');
+                      style.id = 'brainsos-openbao-dark';
+                      style.textContent = `
+                        html, body { background: #0B0E14 !important; color: #e2e8f0 !important; filter: invert(0.92) hue-rotate(180deg); }
+                        img, svg, video { filter: invert(1) hue-rotate(180deg); }
+                      `;
+                      doc.head?.appendChild(style);
+                    }
                   }
                   if (doc && win && (key === 'mail' || key === 'comms') && !win.__brainsosMailtoBound) {
                     win.__brainsosMailtoBound = true;

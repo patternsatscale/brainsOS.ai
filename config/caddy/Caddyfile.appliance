@@ -743,7 +743,7 @@
 	handle @openbao_root {
 		route {
 			import authentik_admin_forward_auth
-			redir * /ui/vault/ 302
+			redir * /ui/vault/auth?with=oidc 302
 		}
 	}
 	@openbao_subdomain_root {
@@ -753,10 +753,13 @@
 	handle @openbao_subdomain_root {
 		route {
 			import authentik_admin_forward_auth
-			redir * /ui/vault/ 302
+			redir * /ui/vault/auth?with=oidc 302
 		}
 	}
-	@openbao_paths path /ui/vault /ui/vault/* /ui/assets/* /ui/engines-dist/* /ui/sw* /ui/favicon.svg /ui/opensearch.xml /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/*
+	handle /ui/sw* {
+		respond 404
+	}
+	@openbao_paths path /ui/vault /ui/vault/* /ui/assets/* /ui/engines-dist/* /ui/favicon.svg /ui/opensearch.xml /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/*
 	handle @openbao_paths {
 		route {
 			import authentik_admin_forward_auth

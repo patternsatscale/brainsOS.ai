@@ -149,7 +149,7 @@ export const SUBSYSTEMS: Record<string, Subsystem> = {
     id: "gateway",
     title: "LiteLLM",
     desc: "Routing & Guardrails — Check every model call against policy",
-    route: "/ui/",
+    route: "/proxy/ui/",
     hotkey: "Alt+3",
     color: "#f59e0b",
     icon: "Shield",

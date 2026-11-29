@@ -195,7 +195,7 @@ services:
     image: clickhouse/clickhouse-server:26.2
     container_name: brainsos-telemetry-clickhouse
     restart: unless-stopped
-    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-768m}
+    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-1280m}
     user: "101:101"
     environment:
       - CLICKHOUSE_DB=default
