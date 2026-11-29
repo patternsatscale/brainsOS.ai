@@ -1,6 +1,6 @@
 <clickhouse>
-  <!-- Bound ClickHouse memory for 8 GiB c7g.xlarge appliance baseline (#356) -->
-  <max_server_memory_usage>536870912</max_server_memory_usage>
+  <!-- Bound ClickHouse memory for 8 GiB c7g.xlarge appliance baseline (#356 / #429) -->
+  <max_server_memory_usage>1073741824</max_server_memory_usage>
   <mark_cache_size>67108864</mark_cache_size>
   <uncompressed_cache_size>67108864</uncompressed_cache_size>
 </clickhouse>

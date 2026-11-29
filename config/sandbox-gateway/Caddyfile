@@ -22,7 +22,7 @@
 
 	@inference_get {
 		method GET
-		path /v1/models /v1/models/*
+		path /v1/models /v1/models/* /model/info /v1/model/info
 	}
 	handle @inference_get {
 		reverse_proxy {$LITELLM_UPSTREAM:litellm:4000}
