@@ -10,6 +10,7 @@ services:
     image: docker.langfuse.com/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4.58.0}
     container_name: brainsos-telemetry-langfuse-web
     restart: unless-stopped
+    mem_limit: ${LANGFUSE_WEB_MEM_LIMIT:-768m}
     depends_on:
       langfuse-db:
         condition: service_healthy
@@ -32,6 +33,7 @@ services:
       - LANGFUSE_MIGRATION_V4_WRITE_MODE=${LANGFUSE_MIGRATION_V4_WRITE_MODE:-dual}
       - LANGFUSE_MIGRATION_V4_NATIVE_OTEL_BEHAVIOUR=${LANGFUSE_MIGRATION_V4_NATIVE_OTEL_BEHAVIOUR:-direct}
       - NODE_ENV=production
+      - NODE_OPTIONS=--max-old-space-size=${LANGFUSE_WEB_MAX_OLD_SPACE_MB:-512}
       - HOSTNAME=0.0.0.0
       - NODE_EXTRA_CA_CERTS=/etc/ssl/caddy/root.crt
       # Native Authentik OIDC Single Sign-On
@@ -116,6 +118,7 @@ services:
     image: docker.langfuse.com/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4.58.0}
     container_name: brainsos-telemetry-langfuse-worker
     restart: unless-stopped
+    mem_limit: ${LANGFUSE_WORKER_MEM_LIMIT:-512m}
     depends_on:
       langfuse-db:
         condition: service_healthy
@@ -139,6 +142,7 @@ services:
       # x-langfuse-ingestion-version: 4 header (Hermes' SDK exporter omits it).
       - LANGFUSE_MIGRATION_V4_NATIVE_OTEL_BEHAVIOUR=${LANGFUSE_MIGRATION_V4_NATIVE_OTEL_BEHAVIOUR:-direct}
       - NODE_ENV=production
+      - NODE_OPTIONS=--max-old-space-size=${LANGFUSE_WORKER_MAX_OLD_SPACE_MB:-384}
       # ClickHouse OLAP Analytics Store
       - CLICKHOUSE_URL=http://clickhouse:8123
       - CLICKHOUSE_MIGRATION_URL=clickhouse://clickhouse:9000
@@ -191,6 +195,7 @@ services:
     image: clickhouse/clickhouse-server:26.2
     container_name: brainsos-telemetry-clickhouse
     restart: unless-stopped
+    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-768m}
     user: "101:101"
     environment:
       - CLICKHOUSE_DB=default
@@ -200,6 +205,7 @@ services:
     volumes:
       - ${LANGFUSE_CLICKHOUSE_DATA_DIR:-${BRAINSOS_TELEMETRY_DIR:-${BRAINSOS_DATA_DIR:-../../data}/telemetry}/clickhouse}:/var/lib/clickhouse
       - ../../config/clickhouse/lens-keeper.xml:/etc/clickhouse-server/config.d/lens-keeper.xml:ro
+      - ../../config/clickhouse/memory-limits.xml:/etc/clickhouse-server/config.d/memory-limits.xml:ro
     ports:
       - "127.0.0.1:8123:8123"
       - "127.0.0.1:9000:9000"

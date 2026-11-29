@@ -195,6 +195,7 @@ services:
     image: brainsos-net-egress-proxy:latest
     container_name: brainsos-agent-egress-proxy
     restart: unless-stopped
+    mem_limit: ${TOOL_EGRESS_MEM_LIMIT:-256m}
     security_opt:
       - "no-new-privileges:true"
     ports:
@@ -218,7 +219,7 @@ services:
       - EXA_API_KEY=${EXA_API_KEY:-}
       - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:-}
     command: >
-      mitmweb --web-host ${TOOL_EGRESS_WEB_HOST:-172.28.0.18} --web-port 8081 --listen-host 0.0.0.0 --listen-port 8082 --set block_global=false --no-web-open-browser -s /addons/theme_loader.py -s /addons/github_auth.py
+      mitmweb --web-host ${TOOL_EGRESS_WEB_HOST:-172.28.0.18} --web-port 8081 --listen-host 0.0.0.0 --listen-port 8082 --set block_global=false --no-web-open-browser -s /addons/theme_loader.py -s /addons/flow_prune.py -s /addons/github_auth.py
     volumes:
       - tool_egress_proxy_data:/home/mitmproxy/.mitmproxy
       - ../../config/egress/addons:/addons:ro

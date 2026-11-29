@@ -264,6 +264,15 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
                 try {
                   const doc = e.currentTarget.contentDocument;
                   const win = e.currentTarget.contentWindow as any;
+                  const iframePath = win?.location?.pathname || '';
+                  if (
+                    iframePath.startsWith('/flows/') ||
+                    iframePath.startsWith('/if/flow/') ||
+                    iframePath.startsWith('/application/o/authorize')
+                  ) {
+                    window.top?.location.reload();
+                    return;
+                  }
                   if (doc) {
                     doc.documentElement.classList.add('dark');
                     doc.documentElement.setAttribute('data-theme', 'dark');

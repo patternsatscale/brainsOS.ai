@@ -491,6 +491,17 @@ fi
 swapoff /swap-hibinit 2>/dev/null || true
 rm -f /swap-hibinit
 
+# Provision idempotent 4 GiB /swapfile with vm.swappiness=10 for 8 GiB c7g.xlarge spikes (#356)
+if [ ! -f /swapfile ]; then
+  fallocate -l 4G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+fi
+swapon /swapfile 2>/dev/null || true
+grep -qE '^/swapfile\s' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+printf 'vm.swappiness=10\n' > /etc/sysctl.d/99-brainsos-swap.conf
+sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+
 # Purge superseded AWS kernel packages so only the latest patched kernel remains in /var/lib/dpkg/status
 LATEST_IMAGE="$(dpkg-query -W -f='${Package}\t${Status}\n' 2>/dev/null | awk '$2=="install" && $3=="ok" && $4=="installed" && $1 ~ /^linux-image-[0-9]+.*-aws$/ {print $1}' | sort -V | tail -n 1)"
 if [ -n "${LATEST_IMAGE}" ]; then
