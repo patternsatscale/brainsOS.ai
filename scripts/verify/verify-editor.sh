@@ -308,11 +308,11 @@ else
   fail_check "brainsos-chat helper script not found inside container."
 fi
 
-# LiteLLM reachability from container
+# LiteLLM reachability from container (probe /v1/models allowlisted on sandbox-gateway)
 log_info "Verifying container reachability to LiteLLM Control Plane (http://litellm:4000)..."
 LITELLM_STATUS=$(docker compose exec -T code-server curl -s -m 5 -o /dev/null -w "%{http_code}" \
   -H "Authorization: Bearer ${OPERATOR_LITELLM_KEY}" \
-  "http://litellm:4000/health/liveness" 2>/dev/null || echo "000")
+  "http://litellm:4000/v1/models" 2>/dev/null || echo "000")
 
 if echo "${LITELLM_STATUS}" | grep -qE '^(200|401|405)'; then
   log_success "Container successfully connected to LiteLLM control plane (HTTP ${LITELLM_STATUS})."

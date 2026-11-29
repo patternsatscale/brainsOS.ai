@@ -1,6 +1,7 @@
 """Unit and integration tests for Ticket #340 (Gitea Source Control & VS Code SCM) and Ticket #334 (Hermes WebUI routing)."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -238,6 +239,64 @@ def test_setup_git_seed_only_initializes_repo_and_gitignore(tmp_path: Path):
     assert "souls/bawtford.md" in tracked
     assert "README.md" in tracked
     assert "control_plane/secret.db" not in tracked
+
+
+def test_setup_git_fails_loudly_when_repo_creation_fails(tmp_path: Path):
+    """Verify setup-git.sh uses BASIC_B64 (not write:repository PAT) for repo creation and fails non-zero on error."""
+    content = SETUP_GIT.read_text(encoding="utf-8")
+    assert 'GITEA_BASIC_B64="${BASIC_B64}"' in content
+    assert 'Authorization: token %s' not in content.split("# 5. Create Default Repository")[1].split("# Push main")[0]
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = "inspect" ]; then
+  echo "true"; exit 0
+fi
+if [ "$1" = "exec" ]; then
+  cmd_str="$*"
+  if [[ "${cmd_str}" == *"gitea admin user list"* ]]; then exit 0; fi
+  if [[ "${cmd_str}" == *"gitea admin user generate-access-token"* ]]; then echo "tok-test"; exit 0; fi
+  if [[ "${cmd_str}" == *"healthz"* ]]; then exit 0; fi
+  if [[ "${cmd_str}" == *"/user/repos"* ]]; then
+    echo 'POST /api/v1/user/repos returned HTTP 403: {"message":"forbidden"}' >&2
+    exit 1
+  fi
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    fake_git = fake_bin / "git"
+    fake_git.write_text(f'#!/usr/bin/env bash\nexec "{real_git}" "$@"\n', encoding="utf-8")
+    fake_git.chmod(0o755)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        'BRAINSOS_SUPERUSER_USERNAME="jsm"\nBRAINSOS_ADMIN_PASSWORD="secret-pass"\nBRAINSOS_DOMAIN="box.example.test"\n',
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if not (k.startswith("BRAINSOS_") and k.endswith("_DIR"))}
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "BRAINSOS_ENV_FILE": str(env_file),
+            "BRAINSOS_DATA_DIR": str(tmp_path / "data"),
+        }
+    )
+    proc = subprocess.run([str(SETUP_GIT)], capture_output=True, text=True, check=False, env=env)
+    assert proc.returncode != 0
+    assert "Failed to ensure Gitea repository" in proc.stderr
+    assert "secret-pass" not in proc.stdout + proc.stderr
 
 
 def test_editor_entrypoint_configures_git_and_scm():

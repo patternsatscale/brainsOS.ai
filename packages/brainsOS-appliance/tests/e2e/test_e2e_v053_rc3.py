@@ -571,6 +571,10 @@ class TestTier1RC3Features:
             "/v1/responses",
             "/v1/embeddings",
             "/v1/models",
+            "/chat/completions",
+            "/responses",
+            "/utils/token_counter",
+            "/model/info",
             "/v1/traces",
             "/v1/logs",
         ):
@@ -1450,7 +1454,11 @@ class TestRC3DockerRuntime:
                     "--network-alias",
                     "litellm",
                     "--network-alias",
+                    "litellm-upstream",
+                    "--network-alias",
                     "lens",
+                    "--network-alias",
+                    "lens-upstream",
                     py_img,
                     "python3",
                     "-c",
@@ -1498,16 +1506,23 @@ class TestRC3DockerRuntime:
                 "  except urllib.error.HTTPError as e: return e.code\n"
                 "out = {\n"
                 "  'models': call(GW, 4000, 'GET', '/v1/models'),\n"
+                "  'model_info': call(GW, 4000, 'GET', '/model/info'),\n"
                 "  'chat': call(GW, 4000, 'POST', '/v1/chat/completions'),\n"
+                "  'root_chat': call(GW, 4000, 'POST', '/chat/completions'),\n"
                 "  'completions': call(GW, 4000, 'POST', '/v1/completions'),\n"
+                "  'root_completions': call(GW, 4000, 'POST', '/completions'),\n"
                 "  'responses': call(GW, 4000, 'POST', '/v1/responses'),\n"
+                "  'root_responses': call(GW, 4000, 'POST', '/responses'),\n"
                 "  'embeddings': call(GW, 4000, 'POST', '/v1/embeddings'),\n"
+                "  'root_embeddings': call(GW, 4000, 'POST', '/embeddings'),\n"
+                "  'token_counter': call(GW, 4000, 'POST', '/utils/token_counter'),\n"
                 "  'key_gen': call(GW, 4000, 'POST', '/key/generate'),\n"
                 "  'ui': call(GW, 4000, 'GET', '/ui'),\n"
                 "  'user_info': call(GW, 4000, 'GET', '/user/info'),\n"
                 "  'model_new': call(GW, 4000, 'POST', '/model/new'),\n"
                 "  'config': call(GW, 4000, 'GET', '/config'),\n"
                 "  'sso': call(GW, 4000, 'GET', '/sso'),\n"
+                "  'health_liveness': call(GW, 4000, 'GET', '/health/liveness'),\n"
                 "  'traces_post': call(GW, 4318, 'POST', '/v1/traces'),\n"
                 "  'logs_post': call(GW, 4318, 'POST', '/v1/logs'),\n"
                 "  'traces_get': call(GW, 4318, 'GET', '/api/traces'),\n"
@@ -1522,9 +1537,23 @@ class TestRC3DockerRuntime:
                 timeout=30,
             )
             results = json.loads(probe.stdout.strip().splitlines()[-1])
-            for ok_key in ("models", "chat", "completions", "responses", "embeddings", "traces_post", "logs_post"):
+            for ok_key in (
+                "models",
+                "model_info",
+                "chat",
+                "root_chat",
+                "completions",
+                "root_completions",
+                "responses",
+                "root_responses",
+                "embeddings",
+                "root_embeddings",
+                "token_counter",
+                "traces_post",
+                "logs_post",
+            ):
                 assert results[ok_key] == 200, f"Expected 200 for {ok_key}, got {results}"
-            for deny_key in ("key_gen", "ui", "user_info", "model_new", "config", "sso", "traces_get"):
+            for deny_key in ("key_gen", "ui", "user_info", "model_new", "config", "sso", "health_liveness", "traces_get"):
                 assert results[deny_key] == 403, f"Expected 403 for {deny_key}, got {results}"
         finally:
             for c in (gw_name, up_name):

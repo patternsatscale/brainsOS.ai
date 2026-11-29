@@ -308,7 +308,13 @@ class BrainsOSMailClient:
         # Step 1: Outbound Dispatch
         # Route external destinations (e.g. @gmail.com) through Amazon SES.
         # Route internal domains (*.local, localhost, BRAINSOS_DOMAIN, BRAINSOS_MAIL_DOMAIN) through local Postfix SMTP.
-        to_domain = to.split("@")[-1].lower() if "@" in to else ""
+        from email.utils import parseaddr
+
+        _, clean_to = parseaddr(to)
+        effective_to = (clean_to or to).strip()
+        _, clean_sender = parseaddr(sender)
+        effective_sender = (clean_sender or sender).strip()
+        to_domain = effective_to.split("@")[-1].lower().rstrip(">") if "@" in effective_to else ""
         is_internal = (
             not to_domain
             or to_domain.endswith(".local")
@@ -323,7 +329,7 @@ class BrainsOSMailClient:
 
         if use_ses:
             try:
-                self._send_via_ses(msg, source=sender, destinations=[to])
+                self._send_via_ses(msg, source=effective_sender, destinations=[effective_to])
             except Exception as e:
                 logger.warning("SES outbound dispatch failed (%s), evaluating fallback...", e)
                 if os.getenv("BRAINSOS_MAIL_ALLOW_FALLBACK", "true").lower() == "true":

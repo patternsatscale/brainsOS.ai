@@ -773,6 +773,7 @@ if [ "$1" = "exec" ]; then
   # Parse optional -u <user>, -i, and -e KEY=VAL flags (Bash 3.2 / POSIX sh compatible)
   _EV_GITEA_BASIC_B64=""
   _EV_GITEA_USER_ENC=""
+  _EV_GITEA_REPO_ENC=""
   _EV_GITEA_TOKEN_NAME=""
   _EV_GITEA_TOKEN_JSON=""
   _EV_CREATE_REPO_JSON=""
@@ -786,6 +787,7 @@ if [ "$1" = "exec" ]; then
         case "${{kv%%=*}}" in
           GITEA_BASIC_B64) _EV_GITEA_BASIC_B64="${{kv#*=}}" ;;
           GITEA_USER_ENC) _EV_GITEA_USER_ENC="${{kv#*=}}" ;;
+          GITEA_REPO_ENC) _EV_GITEA_REPO_ENC="${{kv#*=}}" ;;
           GITEA_TOKEN_NAME) _EV_GITEA_TOKEN_NAME="${{kv#*=}}" ;;
           GITEA_TOKEN_JSON) _EV_GITEA_TOKEN_JSON="${{kv#*=}}" ;;
           CREATE_REPO_JSON) _EV_CREATE_REPO_JSON="${{kv#*=}}" ;;
@@ -825,7 +827,11 @@ if [ "$1" = "exec" ]; then
     exit 0
   fi
   if [[ "${{cmd_str}}" == *"/user/repos"* ]] && [ -n "${{_EV_CREATE_REPO_JSON}}" ]; then
-    printf '%s|%s\\n' "${{_EV_GITEA_TOKEN}}" "${{_EV_CREATE_REPO_JSON}}" >> "${{LOG_DIR}}/repo_create.log"
+    if [ -z "${{_EV_GITEA_BASIC_B64}}" ] || [ -n "${{_EV_GITEA_TOKEN}}" ]; then
+      echo '{{"message":"token does not have at least one of required scope(s): [read:user]"}}' >&2
+      exit 1
+    fi
+    printf '%s|%s|%s|%s\\n' "${{_EV_GITEA_BASIC_B64}}" "${{_EV_GITEA_USER_ENC}}" "${{_EV_GITEA_REPO_ENC}}" "${{_EV_CREATE_REPO_JSON}}" >> "${{LOG_DIR}}/repo_create.log"
     exit 0
   fi
 fi
@@ -882,6 +888,16 @@ exec {shlex.quote(real_git)} "$@"
         assert post_lines
         _, _, tok_json = post_lines[0].split("|", 2)
         assert json.loads(tok_json) == {"name": "brainsos-editor-scm", "scopes": ["write:repository"]}
+
+    repo_lines = (log_dir / "repo_create.log").read_text(encoding="utf-8").splitlines()
+    assert repo_lines
+    repo_b64, repo_user_enc, repo_name_enc, repo_json_raw = repo_lines[0].split("|", 3)
+    assert base64.b64decode(repo_b64).decode("utf-8") == f"{username}:{password}"
+    assert repo_user_enc == urllib.parse.quote(username, safe="")
+    assert repo_name_enc == "agent-box"
+    repo_payload = json.loads(repo_json_raw)
+    assert repo_payload["name"] == "agent-box"
+    assert repo_payload["private"] is True
 
     cred_file = data_dir / ".git" / "credentials"
     assert cred_file.exists()

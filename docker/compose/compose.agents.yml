@@ -42,21 +42,25 @@ services:
       - HERMES_TRUST_REVERSE_PROXY_AUTH=true
       - HERMES_DASHBOARD_PROXY_TOKEN=${HERMES_DASHBOARD_PROXY_TOKEN:-${RUNNER_AUTH_TOKEN:-}}
       - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${BRAINSOS_SUPERUSER_USERNAME:-${BRAINSOS_ADMIN_USERNAME:-admin}}
-      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_PASSWORD:-}
-      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_SESSION_SECRET:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_PASSWORD:-${RUNNER_AUTH_TOKEN:-}}
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_SESSION_SECRET:-${RUNNER_AUTH_TOKEN:-}}
       - HERMES_UID=${HERMES_UID:-10001}
       - HERMES_GID=${HERMES_GID:-10001}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-${LITELLM_URL:-http://litellm:4000/v1}}
-      - OPENAI_API_KEY=${HERMES_LITELLM_KEY:-}
-      - LITELLM_API_KEY=${HERMES_LITELLM_KEY:-}
+      - OPENAI_API_KEY=${HERMES_LITELLM_KEY:-${OPERATOR_LITELLM_KEY:-${TERRASTELLA_LITELLM_KEY:-}}}
+      - LITELLM_API_KEY=${HERMES_LITELLM_KEY:-${OPERATOR_LITELLM_KEY:-${TERRASTELLA_LITELLM_KEY:-}}}
+      - TERRASTELLA_LITELLM_KEY=${TERRASTELLA_LITELLM_KEY:-}
+      - BAWTFORD_LITELLM_KEY=${BAWTFORD_LITELLM_KEY:-}
+      - MARVIN_LITELLM_KEY=${MARVIN_LITELLM_KEY:-}
+      - CINDYPAWFORD_LITELLM_KEY=${CINDYPAWFORD_LITELLM_KEY:-}
       - LITELLM_URL=${LITELLM_URL:-http://litellm:4000/v1}
       # Third-party tool keys are held in OpenBao & injected in transit by tool-egress-proxy (#387)
       - FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:+in-transit-openbao-managed}
       - TAVILY_API_KEY=${TAVILY_API_KEY:+in-transit-openbao-managed}
       - EXA_API_KEY=${EXA_API_KEY:+in-transit-openbao-managed}
       - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:+in-transit-openbao-managed}
-      - HTTP_PROXY=http://brainsos-net-egress-proxy:8082
-      - HTTPS_PROXY=http://brainsos-net-egress-proxy:8082
+      - HTTP_PROXY=http://${RUNNER_AUTH_TOKEN:+hermes:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
+      - HTTPS_PROXY=http://${RUNNER_AUTH_TOKEN:+hermes:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
       - NO_PROXY=localhost,127.0.0.1,host.docker.internal,litellm,brainsos-control-litellm,mail-server,brainsos-net-mail-server,lens,brainsos-lens,brainsos-telemetry-lens
       - no_proxy=localhost,127.0.0.1,host.docker.internal,litellm,brainsos-control-litellm,mail-server,brainsos-net-mail-server,lens,brainsos-lens,brainsos-telemetry-lens
       # Write-only LiteLLM Lens OTLP observability (LANGFUSE_SECRET_KEY stripped per #400)
@@ -120,16 +124,16 @@ services:
     environment:
       - RUNNER_AUTH_TOKEN=${RUNNER_AUTH_TOKEN:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-${LITELLM_URL:-http://litellm:4000/v1}}
-      - OPENAI_API_KEY=${OPENAI_SDK_LITELLM_KEY:-}
-      - LITELLM_API_KEY=${OPENAI_SDK_LITELLM_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_SDK_LITELLM_KEY:-${OPERATOR_LITELLM_KEY:-${TERRASTELLA_LITELLM_KEY:-}}}
+      - LITELLM_API_KEY=${OPENAI_SDK_LITELLM_KEY:-${OPERATOR_LITELLM_KEY:-${TERRASTELLA_LITELLM_KEY:-}}}
       - LITELLM_URL=${LITELLM_URL:-http://litellm:4000/v1}
       - BRAINSOS_TELEMETRY_BACKEND=lens
       - LENS_ENABLED=${LENS_ENABLED:-true}
       - LANGFUSE_ENABLED=false
       - LENS_OTLP_ENDPOINT=${LENS_OTLP_ENDPOINT:-http://lens:4318/v1/traces}
       - LITELLM_TRACING_KEY=${LITELLM_TRACING_KEY:-}
-      - HTTP_PROXY=http://brainsos-net-egress-proxy:8082
-      - HTTPS_PROXY=http://brainsos-net-egress-proxy:8082
+      - HTTP_PROXY=http://${RUNNER_AUTH_TOKEN:+openai:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
+      - HTTPS_PROXY=http://${RUNNER_AUTH_TOKEN:+openai:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
       - NO_PROXY=localhost,127.0.0.1,host.docker.internal,litellm,mail-server,lens,brainsos-lens,brainsos-telemetry-lens
       - no_proxy=localhost,127.0.0.1,host.docker.internal,litellm,mail-server,lens,brainsos-lens,brainsos-telemetry-lens
     volumes:
@@ -163,16 +167,16 @@ services:
     environment:
       - RUNNER_AUTH_TOKEN=${RUNNER_AUTH_TOKEN:-}
       - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-http://litellm:4000}
-      - ANTHROPIC_API_KEY=${CLAUDE_SDK_LITELLM_KEY:-}
-      - LITELLM_API_KEY=${CLAUDE_SDK_LITELLM_KEY:-}
+      - ANTHROPIC_API_KEY=${CLAUDE_SDK_LITELLM_KEY:-${OPERATOR_LITELLM_KEY:-${TERRASTELLA_LITELLM_KEY:-}}}
+      - LITELLM_API_KEY=${CLAUDE_SDK_LITELLM_KEY:-${OPERATOR_LITELLM_KEY:-${TERRASTELLA_LITELLM_KEY:-}}}
       - LITELLM_URL=${LITELLM_URL:-http://litellm:4000}
       - BRAINSOS_TELEMETRY_BACKEND=lens
       - LENS_ENABLED=${LENS_ENABLED:-true}
       - LANGFUSE_ENABLED=false
       - LENS_OTLP_ENDPOINT=${LENS_OTLP_ENDPOINT:-http://lens:4318/v1/traces}
       - LITELLM_TRACING_KEY=${LITELLM_TRACING_KEY:-}
-      - HTTP_PROXY=http://brainsos-net-egress-proxy:8082
-      - HTTPS_PROXY=http://brainsos-net-egress-proxy:8082
+      - HTTP_PROXY=http://${RUNNER_AUTH_TOKEN:+claude:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
+      - HTTPS_PROXY=http://${RUNNER_AUTH_TOKEN:+claude:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
       - NO_PROXY=localhost,127.0.0.1,host.docker.internal,litellm,mail-server,lens,brainsos-lens,brainsos-telemetry-lens
       - no_proxy=localhost,127.0.0.1,host.docker.internal,litellm,mail-server,lens,brainsos-lens,brainsos-telemetry-lens
     volumes:
@@ -210,7 +214,7 @@ services:
       - OPENBAO_SECRET_ID=${OPENBAO_SECRET_ID:-}
       - TOOL_EGRESS_ALLOWED_CONTAINERS=${TOOL_EGRESS_ALLOWED_CONTAINERS:-runner-hermes,runner-openai,runner-claude}
       - TOOL_EGRESS_REQUIRE_PROXY_AUTH=${TOOL_EGRESS_REQUIRE_PROXY_AUTH:-true}
-      - TOOL_EGRESS_PROXY_TOKENS=${TOOL_EGRESS_PROXY_TOKENS:-}
+      - TOOL_EGRESS_PROXY_TOKENS=${TOOL_EGRESS_PROXY_TOKENS:-${RUNNER_AUTH_TOKEN:+hermes:${RUNNER_AUTH_TOKEN},openai:${RUNNER_AUTH_TOKEN},claude:${RUNNER_AUTH_TOKEN}}}
       - TOOL_EGRESS_PROXY_SECRET=${TOOL_EGRESS_PROXY_SECRET:-}
       - GITHUB_ALLOWED_REPOS=${GITHUB_ALLOWED_REPOS:-}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}

@@ -265,28 +265,55 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
                   const doc = e.currentTarget.contentDocument;
                   const win = e.currentTarget.contentWindow as any;
                   const iframePath = win?.location?.pathname || '';
+                  const iframeSearch = win?.location?.search || '';
                   if (
-                    iframePath.startsWith('/flows/') ||
-                    iframePath.startsWith('/if/flow/') ||
-                    iframePath.startsWith('/application/o/authorize')
+                    iframePath.startsWith('/if/flow/default-authentication-flow') ||
+                    iframePath.startsWith('/flows/-/default/authentication') ||
+                    iframePath.startsWith('/if/flow/default-invalidation-flow') ||
+                    iframePath.startsWith('/flows/-/default/invalidation')
                   ) {
                     window.top?.location.reload();
                     return;
+                  }
+                  if (
+                    doc &&
+                    win &&
+                    (key === 'telemetry' || key === 'trace') &&
+                    !iframeSearch.includes('error') &&
+                    !win.__brainsosLangfuseSsoClicked
+                  ) {
+                    let tries = 0;
+                    const tryClickSso = () => {
+                      tries += 1;
+                      try {
+                        const curDoc = e.currentTarget?.contentDocument || doc;
+                        const curWin = (e.currentTarget?.contentWindow as any) || win;
+                        const curPath = curWin?.location?.pathname || '';
+                        const curSearch = curWin?.location?.search || '';
+                        if (curSearch.includes('error') || curWin?.__brainsosLangfuseSsoClicked) {
+                          return;
+                        }
+                        if (curPath.startsWith('/auth/sign-in')) {
+                          const btns = Array.from(curDoc.querySelectorAll('button')) as HTMLButtonElement[];
+                          const ssoBtn = btns.find((b) => /brainsOS SSO|Authentik|SSO/i.test(b.textContent || ''));
+                          if (ssoBtn && !ssoBtn.disabled) {
+                            curWin.__brainsosLangfuseSsoClicked = true;
+                            ssoBtn.click();
+                            return;
+                          }
+                        }
+                        if (tries < 30) {
+                          curWin.setTimeout(tryClickSso, 200);
+                        }
+                      } catch {}
+                    };
+                    win.setTimeout(tryClickSso, 200);
                   }
                   if (doc) {
                     doc.documentElement.classList.add('dark');
                     doc.documentElement.setAttribute('data-theme', 'dark');
                     doc.documentElement.style.colorScheme = 'dark';
                     doc.body?.classList.add('dark');
-                    if (key === 'secrets' && !doc.getElementById('brainsos-openbao-dark')) {
-                      const style = doc.createElement('style');
-                      style.id = 'brainsos-openbao-dark';
-                      style.textContent = `
-                        html, body { background: #0B0E14 !important; color: #e2e8f0 !important; filter: invert(0.92) hue-rotate(180deg); }
-                        img, svg, video { filter: invert(1) hue-rotate(180deg); }
-                      `;
-                      doc.head?.appendChild(style);
-                    }
                   }
                   if (doc && win && (key === 'mail' || key === 'comms') && !win.__brainsosMailtoBound) {
                     win.__brainsosMailtoBound = true;

@@ -32,7 +32,7 @@ model_list:
 
   - model_name: claude-3-5-haiku
     litellm_params:
-      model: bedrock/us.anthropic.claude-3-5-haiku-20241022-v1:0
+      model: bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0
       aws_region_name: os.environ/AWS_DEFAULT_REGION
       timeout: 120
 
@@ -96,3 +96,22 @@ general_settings:
 
 router_settings:
   max_parallel_requests: 2
+  fallbacks:
+    - brainsos-core:
+        - amazon-nova-pro
+    - claude-sonnet-4-5:
+        - amazon-nova-pro
+    - "qwen3.8:latest":
+        - amazon-nova-pro
+    - cindy-active-coding-model:
+        - amazon-nova-pro
+    - claude-haiku-4-5:
+        - amazon-nova-lite
+    - claude-3-5-haiku:
+        - amazon-nova-lite
+    - "llama3.2:3b":
+        - amazon-nova-lite
+    - "gemma2:2b":
+        - amazon-nova-lite
+    - "qwen2.5:latest":
+        - amazon-nova-lite

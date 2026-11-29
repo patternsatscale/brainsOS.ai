@@ -748,7 +748,9 @@ def _apply_brainsos_proxy_db_logger_no_log_fix() -> None:
                     return False
                 if isinstance(litellm_params, dict) and litellm_params.get("no-log", False) is True:
                     if isinstance(callback, CustomLogger) and (
-                        "_PROXY" in cls_name.upper() or cls_name == "LensExporter"
+                        "_PROXY" in cls_name.upper()
+                        or cls_name == "LensExporter"
+                        or ("langfuse" in cls_name.lower() and _is_langfuse_enabled())
                     ):
                         return True
                 return _orig_should_run(self, callback, litellm_params, event_hook)

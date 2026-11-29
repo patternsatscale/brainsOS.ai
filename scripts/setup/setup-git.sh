@@ -373,6 +373,7 @@ print(base64.b64encode(creds).decode("ascii"))
 PYEOF
 )"
 URL_ENCODED_USER="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${PRIMARY_USER}")"
+URL_ENCODED_REPO="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${DEFAULT_REPO}")"
 
 docker exec -i \
   -e GITEA_BASIC_B64="${BASIC_B64}" \
@@ -437,19 +438,45 @@ chmod 600 "${CRED_FILE}" 2>/dev/null || true
 # ------------------------------------------------------------------------------
 log_info "Ensuring default repository '${PRIMARY_USER}/${DEFAULT_REPO}' exists in Gitea..."
 CREATE_REPO_JSON="$(GITEA_REPO_NAME="${DEFAULT_REPO}" python3 -c 'import json, os; print(json.dumps({"name": os.environ["GITEA_REPO_NAME"], "description": "brainsOS Appliance Prompts, Souls, Skills & OKF Memories", "private": True, "auto_init": False, "default_branch": "main"}))')"
-docker exec -i \
+if ! docker exec -i \
   -e GITEA_USER_ENC="${URL_ENCODED_USER}" \
-  -e GITEA_REPO="${DEFAULT_REPO}" \
-  -e GITEA_TOKEN="${GITEA_TOKEN}" \
+  -e GITEA_REPO_ENC="${URL_ENCODED_REPO}" \
+  -e GITEA_BASIC_B64="${BASIC_B64}" \
   -e CREATE_REPO_JSON="${CREATE_REPO_JSON}" \
   "${GITEA_CONTAINER}" sh -c '
-    REPO_ENC=$(printf "%s" "${GITEA_REPO}" | sed "s/ /%20/g")
-    status=$(printf "header = \"Authorization: token %s\"\n" "${GITEA_TOKEN}" | curl -s -o /dev/null -w "%{http_code}" -K - "http://127.0.0.1:3000/api/v1/repos/${GITEA_USER_ENC}/${REPO_ENC}")
-    if [ "${status}" != "200" ]; then
-      printf "header = \"Authorization: token %s\"\n" "${GITEA_TOKEN}" | \
-        curl -sf -X POST -K - -H "Content-Type: application/json" -d "${CREATE_REPO_JSON}" "http://127.0.0.1:3000/api/v1/user/repos" >/dev/null 2>&1 || true
+    set -eu
+    resp_file="$(mktemp)"
+    status="$(printf "header = \"Authorization: Basic %s\"\n" "${GITEA_BASIC_B64}" | \
+      curl -s -o "${resp_file}" -w "%{http_code}" -K - "http://127.0.0.1:3000/api/v1/repos/${GITEA_USER_ENC}/${GITEA_REPO_ENC}")" || status="000"
+    if [ "${status}" = "200" ]; then
+      rm -f "${resp_file}"
+      exit 0
     fi
-  ' || true
+    if [ "${status}" != "404" ]; then
+      printf "GET /api/v1/repos/%s/%s returned HTTP %s: %s\n" "${GITEA_USER_ENC}" "${GITEA_REPO_ENC}" "${status}" "$(cat "${resp_file}" 2>/dev/null || true)" >&2
+      rm -f "${resp_file}"
+      exit 1
+    fi
+    create_status="$(printf "header = \"Authorization: Basic %s\"\n" "${GITEA_BASIC_B64}" | \
+      curl -s -X POST -o "${resp_file}" -w "%{http_code}" -K - \
+        -H "Content-Type: application/json" \
+        -d "${CREATE_REPO_JSON}" \
+        "http://127.0.0.1:3000/api/v1/user/repos")" || create_status="000"
+    case "${create_status}" in
+      200|201|409)
+        rm -f "${resp_file}"
+        exit 0
+        ;;
+      *)
+        printf "POST /api/v1/user/repos returned HTTP %s: %s\n" "${create_status}" "$(cat "${resp_file}" 2>/dev/null || true)" >&2
+        rm -f "${resp_file}"
+        exit 1
+        ;;
+    esac
+  '; then
+  log_error "Failed to ensure Gitea repository '${PRIMARY_USER}/${DEFAULT_REPO}' exists."
+  exit 1
+fi
 
 # Push main and initial-setup branches using credential helper files (never credentials in CLI URLs)
 PUSHED=false

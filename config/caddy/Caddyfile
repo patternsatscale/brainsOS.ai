@@ -1,6 +1,7 @@
 {
 	admin off
 	auto_https disable_redirects
+	order replace after encode
 }
 
 # ==============================================================================
@@ -387,7 +388,8 @@ import tls_policy.caddy
 		}
 		@proxy_host_v1 {
 			path /v1/* /proxy/v1/*
-			not path /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/*
+			not path /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/* /v1/traces /v1/traces/* /v1/agents /v1/agents/* /v1/mcp/* /v1/skills /v1/skills/* /v1/tool/* /v1/access_group* /v1/environments* /v1/memory* /v1/sessions* /v1/user_profiles* /v1/vaults* /proxy/v1/traces /proxy/v1/traces/* /proxy/v1/agents /proxy/v1/agents/* /proxy/v1/mcp/* /proxy/v1/skills /proxy/v1/skills/* /proxy/v1/tool/*
+			not header_regexp Referer ^https?://[^/]+/(proxy/)?ui(/|$|\?)
 		}
 		handle @proxy_host_v1 {
 			uri strip_prefix /proxy
@@ -408,7 +410,8 @@ import tls_policy.caddy
 
 	@proxy_api_path {
 		path /proxy/v1/* /v1/*
-		not path /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/*
+		not path /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/* /v1/traces /v1/traces/* /v1/agents /v1/agents/* /v1/mcp/* /v1/skills /v1/skills/* /v1/tool/* /v1/access_group* /v1/environments* /v1/memory* /v1/sessions* /v1/user_profiles* /v1/vaults* /proxy/v1/traces /proxy/v1/traces/* /proxy/v1/agents /proxy/v1/agents/* /proxy/v1/mcp/* /proxy/v1/skills /proxy/v1/skills/* /proxy/v1/tool/*
+		not header_regexp Referer ^https?://[^/]+/(proxy/)?ui(/|$|\?)
 	}
 	handle @proxy_api_path {
 		uri strip_prefix /proxy
@@ -713,16 +716,33 @@ import tls_policy.caddy
 	handle /ui/sw* {
 		respond 404
 	}
+	handle /ui/assets/brainsos-openbao-dark.css {
+		route {
+			import authentik_admin_forward_auth
+			root * /etc/caddy
+			rewrite * /openbao-dark.css
+			header Content-Type "text/css; charset=utf-8"
+			header Cache-Control "public, max-age=300"
+			file_server
+		}
+	}
 	@openbao_paths path /ui/vault /ui/vault/* /ui/assets/* /ui/engines-dist/* /ui/favicon.svg /ui/opensearch.xml /v1/sys/* /v1/auth/* /v1/secret/* /v1/identity/* /v1/cubbyhole/*
 	handle @openbao_paths {
 		route {
 			import authentik_admin_forward_auth
+			replace {
+				match {
+					header Content-Type text/html*
+				}
+				"</head>" `<link rel="stylesheet" href="/ui/assets/brainsos-openbao-dark.css?v=20261129-1"></head>`
+			}
 			reverse_proxy {$OPENBAO_UPSTREAM:openbao:8200} {
 				transport http {
 					tls
 					tls_trust_pool file /etc/ssl/openbao/ca.crt
 					tls_server_name openbao
 				}
+				header_up Accept-Encoding identity
 				header_down -x-frame-options
 				header_down -content-security-policy
 				flush_interval -1

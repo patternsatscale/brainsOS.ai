@@ -181,7 +181,9 @@ def _resolve_lens_endpoint(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
     explicit = (env.get("LENS_OTLP_ENDPOINT") or env.get("BRAINSOS_LENS_URL") or "").strip()
     if explicit:
-        return explicit if explicit.endswith(_LENS_TRACES_PATH) else f"{explicit.rstrip('/')}{_LENS_TRACES_PATH}"
+        candidate = explicit if explicit.endswith(_LENS_TRACES_PATH) else f"{explicit.rstrip('/')}{_LENS_TRACES_PATH}"
+        if (environ is not None and environ is not os.environ) or _is_url_reachable(candidate, 4318):
+            return candidate
 
     try:
         loopback_port = int(env.get("LENS_PORT", "4318"))
@@ -215,6 +217,20 @@ def _resolve_lens_endpoint(environ: Mapping[str, str] | None = None) -> str:
     return f"http://lens:4318{_LENS_TRACES_PATH}"
 
 
+def _is_url_reachable(url: str, default_port: int) -> bool:
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(url if "://" in url else f"http://{url}")
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else default_port)
+        if not host:
+            return False
+        return _tcp_probe(host, port, timeout=0.25)
+    except Exception:
+        return False
+
+
 def _resolve_langfuse_base_url(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
     explicit = (
@@ -224,7 +240,9 @@ def _resolve_langfuse_base_url(environ: Mapping[str, str] | None = None) -> str:
         or ""
     ).strip()
     if explicit:
-        return explicit.rstrip("/")
+        clean_explicit = explicit.rstrip("/")
+        if (environ is not None and environ is not os.environ) or _is_url_reachable(clean_explicit, 3000):
+            return clean_explicit
 
     try:
         loopback_port = int(env.get("LANGFUSE_PORT", "3001"))

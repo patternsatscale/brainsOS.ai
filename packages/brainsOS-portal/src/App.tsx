@@ -208,6 +208,12 @@ export function App() {
   const handleSelectSubsystem = useCallback((key: string) => {
     if (SUBSYSTEMS[key]) {
       setActiveKey(key);
+      try {
+        const p = window.location.pathname;
+        if (p === '/' || p === '' || p === '/index.html') {
+          window.history.replaceState(null, '', `#${key}`);
+        }
+      } catch {}
       setCustomUrls((prev) => {
         if (!prev[key]) return prev;
         const next = { ...prev };
@@ -226,6 +232,12 @@ export function App() {
       auth: '/if/flow/default-user-settings-flow/?next=/if/flow/default-user-settings-flow/',
     }));
     setActiveKey('auth');
+    try {
+      const p = window.location.pathname;
+      if (p === '/' || p === '' || p === '/index.html') {
+        window.history.replaceState(null, '', '#auth');
+      }
+    } catch {}
     showToast('Opened Profile Settings');
   }, [showToast]);
 

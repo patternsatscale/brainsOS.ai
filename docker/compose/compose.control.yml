@@ -100,6 +100,7 @@ services:
         ipv4_address: ${LITELLM_INGRESS_IP:-172.28.0.11}
         aliases:
           - litellm
+          - litellm-upstream
           - brainsos-litellm
           - brainsos-infra-litellm
           - brainsos-control-litellm
@@ -130,6 +131,9 @@ services:
     pids_limit: 128
     security_opt:
       - "no-new-privileges:true"
+    environment:
+      - LITELLM_UPSTREAM=${LITELLM_UPSTREAM:-litellm-upstream:4000}
+      - LENS_UPSTREAM=${LENS_UPSTREAM:-lens-upstream:4318}
     volumes:
       - ../../config/sandbox-gateway:/etc/caddy:ro
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
