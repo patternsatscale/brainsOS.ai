@@ -9,6 +9,8 @@ import sys
 from brainsos_mail.ingress.config import IngressConfig
 from brainsos_mail.ingress.sqs_consumer import SqsIngressConsumer
 
+logger = logging.getLogger(__name__)
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -99,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         config.aws_region = args.region
 
     if not config.sqs_queue_url:
-        logging.getLogger(__name__).warning(
+        logger.warning(
             "INGRESS_QUEUE_URL is not configured. Inbound email ingress daemon will not start."
         )
         return 0
@@ -108,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         processed = consumer.poll_once()
-        logging.getLogger(__name__).info("Finished single poll batch; processed %d messages.", processed)
+        logger.info("Finished single poll batch; processed %d messages.", processed)
         return 0
 
     consumer.run()

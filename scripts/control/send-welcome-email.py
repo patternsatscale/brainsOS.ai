@@ -15,7 +15,9 @@ import html
 import os
 import re
 import smtplib
+import sys
 import time
+from collections.abc import ItemsView, KeysView, ValuesView
 from dataclasses import dataclass
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -93,13 +95,13 @@ class OnboardingEmailSpec:
     def get(self, key: str, default: Any = None) -> Any:
         return self.to_dict().get(key, default)
 
-    def keys(self):
+    def keys(self) -> KeysView[str]:
         return self.to_dict().keys()
 
-    def items(self):
+    def items(self) -> ItemsView[str, Any]:
         return self.to_dict().items()
 
-    def values(self):
+    def values(self) -> ValuesView[Any]:
         return self.to_dict().values()
 
 
@@ -1109,6 +1111,8 @@ def render_welcome_html(
         portal_domain=portal_domain,
         unit_name=unit_name,
     )
+    if not specs:
+        raise ValueError("No onboarding email templates found.")
     return specs[-1].html_body
 
 
@@ -1161,6 +1165,8 @@ def build_rfc822_message(
         portal_domain=portal_domain,
         unit_name=unit_name,
     )
+    if not specs:
+        raise ValueError("No onboarding email templates found.")
     return format_rfc822_from_spec(specs[-1], recipient_user, recipient_name, mail_domain)
 
 
@@ -1177,7 +1183,9 @@ def _find_matching_messages(
         if not p.is_file() or p in matches:
             continue
         try:
-            head = p.read_text(encoding="utf-8", errors="ignore")[:2048]
+            # Read only the leading 2 KiB header block instead of loading full RFC822 bodies.
+            with p.open("r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(2048)
         except OSError:
             continue
         if msg_id_token in head:
@@ -1358,8 +1366,8 @@ def main() -> int:
                     portal_domain=portal_domain,
                     repo_root=repo_root,
                 )
-            except PermissionError:
-                pass
+            except PermissionError as exc:
+                sys.stderr.write(f"[WARN] Skipping unwritable Maildir for '{box}' in {vmail_dir}: {exc}\n")
 
     if args.smtp:
         specs = build_onboarding_specs(
@@ -1387,8 +1395,8 @@ def main() -> int:
                         [f"{su_user}@{mail_domain}"],
                         msg.as_string(),
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write(f"[WARN] SMTP onboarding delivery failed for {spec.id}: {exc}\n")
 
     return 0
 

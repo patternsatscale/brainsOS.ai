@@ -23,7 +23,7 @@ export function setupSesIdentities(
 
     // 3. Route 53 DNS Records (DKIM + Inbound SES MX)
     if (domain === zoneName || domain.endsWith(`.${zoneName}`)) {
-      // Inbound MX record pointing to AWS SES
+      // MX record directs incoming SMTP mail for this domain to AWS SES's regional endpoint.
       new aws.route53.Record(`SesMxRecord-${cleanId}`, {
         zoneId,
         name: domain,
@@ -32,7 +32,7 @@ export function setupSesIdentities(
         records: [`10 inbound-smtp.${region}.amazonaws.com`],
       });
 
-      // Easy DKIM CNAME records
+      // Easy DKIM publishes 3 CNAME public keys so recipients can verify cryptographic signatures on outbound mail.
       for (let i = 0; i < 3; i++) {
         new aws.route53.Record(`SesDkimRecord-${cleanId}-${i}`, {
           zoneId,
@@ -43,7 +43,7 @@ export function setupSesIdentities(
         });
       }
 
-      // SPF TXT record
+      // SPF TXT record authorizes Amazon SES servers to send mail on behalf of this domain.
       new aws.route53.Record(`SesSpfRecord-${cleanId}`, {
         zoneId,
         name: domain,
@@ -52,7 +52,7 @@ export function setupSesIdentities(
         records: ["v=spf1 include:amazonses.com ~all"],
       });
 
-      // DMARC TXT record
+      // DMARC policy TXT record instructs receiving mail servers how to report/handle SPF/DKIM failures.
       new aws.route53.Record(`SesDmarcRecord-${cleanId}`, {
         zoneId,
         name: `_dmarc.${domain}`,
@@ -84,6 +84,8 @@ export function createMailReceiptRule(
     ruleSetName: `brainsos-mail-ingress-rules-${cleanStage}`,
   });
 
+  // `scanEnabled: true` makes SES evaluate spam/virus/SPF/DKIM/DMARC verdicts before
+  // running `position: 1` (write raw MIME to S3) and `position: 2` (async Lambda trigger).
   const receiptRule = new aws.ses.ReceiptRule(
     `BrainsOSMailIngressRule-${cleanStage}`,
     {
@@ -114,6 +116,7 @@ export function createMailReceiptRule(
     { dependsOn: dependsOn || [] }
   );
 
+  // AWS SES permits only ONE ActiveReceiptRuleSet per AWS account and region.
   const activeRuleSet = new aws.ses.ActiveReceiptRuleSet(`BrainsOSMailActiveRuleSet-${cleanStage}`, {
     ruleSetName: ruleSet.ruleSetName,
   }, { dependsOn: [receiptRule] });

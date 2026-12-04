@@ -7,42 +7,47 @@
 # and automatically rebuilds/reloads platform services.
 # ==============================================================================
 
+# -e: abort on error, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Terminal colors & styling
-BOLD="\033[1m"
-GREEN="\033[0;32m"
-BLUE="\033[0;34m"
-YELLOW="\033[1;33m"
-RED="\033[0;31m"
-CYAN="\033[0;36m"
-NC="\033[0m"
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-}"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-fi
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: generate-env.sh is copied standalone by 12+ pytest suites.
+  BOLD="\033[1m"
+  GREEN="\033[0;32m"
+  BLUE="\033[0;34m"
+  YELLOW="\033[1;33m"
+  RED="\033[0;31m"
+  CYAN="\033[0;36m"
+  NC="\033[0m"
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
 
 ENV_FILE="${BRAINSOS_ENV_FILE:-${REPO_ROOT}/.env}"
+# Resolve symlinks (e.g., /opt/brainsos/.env -> /mnt/.env) so the target is updated
+# atomically in place without replacing the symlink itself.
 if [ -L "${ENV_FILE}" ]; then
   REAL_ENV_FILE="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${ENV_FILE}")"
 else
@@ -90,15 +95,15 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --domain)
-      CUSTOM_DOMAIN="$2"
+      CUSTOM_DOMAIN="${2:?--domain requires a value}"
       shift 2
       ;;
     --mail-domain)
-      CUSTOM_MAIL_DOMAIN="$2"
+      CUSTOM_MAIL_DOMAIN="${2:?--mail-domain requires a value}"
       shift 2
       ;;
     --data-dir)
-      CUSTOM_DATA_DIR="$2"
+      CUSTOM_DATA_DIR="${2:?--data-dir requires a path}"
       shift 2
       ;;
     --force-passwords)
@@ -150,10 +155,35 @@ if [ ! -f "${LOOKUP_ENV}" ] && [ -f "${REAL_ENV_FILE}.bak" ]; then
   LOOKUP_ENV="${REAL_ENV_FILE}.bak"
 fi
 
+# Strip both single quotes (written by env-upsert.sh) and double quotes cleanly.
+read_existing_env_key() {
+  local env_path="$1" key="$2" fallback="$3"
+  python3 -c '
+import shlex, sys
+path, key, fallback = sys.argv[1], sys.argv[2], sys.argv[3]
+val = fallback
+with open(path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == key:
+            v = v.strip()
+            try:
+                parts = shlex.split(v, posix=True)
+                val = parts[0] if len(parts) == 1 else v.strip("\"\x27")
+            except ValueError:
+                val = v.strip("\"\x27")
+            break
+print(val if val else fallback)
+' "${env_path}" "${key}" "${fallback}" 2>/dev/null || printf '%s\n' "${fallback}"
+}
+
 if [ -f "${LOOKUP_ENV}" ]; then
-  EXISTING_DOMAIN=$(grep -E "^BRAINSOS_DOMAIN=" "${LOOKUP_ENV}" 2>/dev/null | cut -d= -f2- | tr -d '"' || echo "brainsos.local")
-  EXISTING_MAIL_DOMAIN=$(grep -E "^BRAINSOS_MAIL_DOMAIN=" "${LOOKUP_ENV}" 2>/dev/null | cut -d= -f2- | tr -d '"' || echo "")
-  EXISTING_DATA_DIR=$(grep -E "^BRAINSOS_DATA_DIR=" "${LOOKUP_ENV}" 2>/dev/null | cut -d= -f2- | tr -d '"' || echo "${EXISTING_DATA_DIR}")
+  EXISTING_DOMAIN="$(read_existing_env_key "${LOOKUP_ENV}" "BRAINSOS_DOMAIN" "brainsos.local")"
+  EXISTING_MAIL_DOMAIN="$(read_existing_env_key "${LOOKUP_ENV}" "BRAINSOS_MAIL_DOMAIN" "")"
+  EXISTING_DATA_DIR="$(read_existing_env_key "${LOOKUP_ENV}" "BRAINSOS_DATA_DIR" "${EXISTING_DATA_DIR}")"
 fi
 
 TARGET_DOMAIN="${CUSTOM_DOMAIN:-${EXISTING_DOMAIN:-brainsos.local}}"

@@ -23,6 +23,9 @@ class SearchResult:
 class VectorStore(ABC):
     """Abstract VectorStore interface for memory indexing & retrieval."""
 
+    # Service Provider Interface (SPI): lets OKFEngine notify an optional external
+    # vector index on writes without coupling flat-Markdown storage to any DB driver.
+
     @abstractmethod
     def upsert_note(self, note: OKFNote) -> None:
         """Embed and upsert note into vector index."""

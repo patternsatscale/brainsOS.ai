@@ -16,20 +16,28 @@
 
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-[ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback preserves standalone execution without scripts/lib/.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+fi
 cd "${REPO_ROOT}"
 
 CONFIRM=false
@@ -50,12 +58,13 @@ for arg in "$@"; do
 done
 
 # Rule 13: only run on a configured execution host
-if [ ! -f .env ]; then
-  log_error "No .env found. This is not a configured execution host."
+ENV_FILE="${BRAINSOS_ENV_FILE:-${REPO_ROOT}/.env}"
+if [ ! -f "${ENV_FILE}" ]; then
+  log_error "No .env found at ${ENV_FILE}. This is not a configured execution host."
   exit 1
 fi
 set -a
-. ./.env
+. "${ENV_FILE}"
 set +a
 
 if [ "${CONFIRM}" != true ]; then
@@ -63,7 +72,8 @@ if [ "${CONFIRM}" != true ]; then
   exit 1
 fi
 
-if pgrep -f "brainsos_agent.worker" >/dev/null 2>&1; then
+# Bracketed regex avoids `pgrep -f` matching its own command line.
+if pgrep -f "[b]rainsos_agent.worker" >/dev/null 2>&1; then
   log_error "Queue worker is running. Stop it first: ./scripts/control/start-control-plane.sh stop"
   exit 1
 fi
@@ -85,7 +95,8 @@ PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
 log_info "Resolving agent mailboxes from manifest: ${MANIFEST}"
 AGENT_IDS="$("${PYTHON_BIN}" - "${MANIFEST}" <<'PY'
 import sys, yaml
-data = yaml.safe_load(open(sys.argv[1])) or {}
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = yaml.safe_load(fh) or {}
 for a in data.get("agents", []):
     email = a.get("email") or {}
     if a.get("id") and email.get("enabled", True):
@@ -104,7 +115,8 @@ fi
 
 DOVECOT_USERS="$(docker compose exec -T mail-server doveadm user '*' 2>/dev/null || true)"
 
-for agent_id in ${AGENT_IDS}; do
+while IFS= read -r agent_id; do
+  [ -z "${agent_id}" ] && continue
   login="$(printf '%s\n' "${DOVECOT_USERS}" | grep -m1 "^${agent_id}@" || true)"
   if [ -z "${login}" ]; then
     log_warn "No Dovecot account for agent '${agent_id}'; skipping."
@@ -113,7 +125,7 @@ for agent_id in ${AGENT_IDS}; do
   count="$(docker compose exec -T mail-server doveadm search -u "${login}" mailbox '*' all 2>/dev/null | wc -l | tr -d ' ')"
   docker compose exec -T mail-server doveadm expunge -u "${login}" mailbox '*' all
   log_success "Mailbox '${agent_id}': expunged ${count} message(s) across all folders."
-done
+done <<< "${AGENT_IDS}"
 
 # ------------------------------------------------------------------------------
 # 2. Inbound spool (raw .eml + .done markers). Files are written by the mail
@@ -121,8 +133,9 @@ done
 # ------------------------------------------------------------------------------
 CONTAINER_SPOOL="/var/spool/brainsos/inbound"
 if docker compose exec -T mail-server test -d "${CONTAINER_SPOOL}" 2>/dev/null; then
-  spool_count="$(docker compose exec -T mail-server sh -c "find '${CONTAINER_SPOOL}' -maxdepth 1 -type f \( -name '*.eml' -o -name '*.done' \) | wc -l" | tr -d ' \r')"
-  docker compose exec -T mail-server sh -c "find '${CONTAINER_SPOOL}' -maxdepth 1 -type f \( -name '*.eml' -o -name '*.done' \) -delete"
+  # Pass CONTAINER_SPOOL as $1 so the inner shell never interpolates an unquoted path string.
+  spool_count="$(docker compose exec -T mail-server sh -c 'find "$1" -maxdepth 1 -type f \( -name "*.eml" -o -name "*.done" \) | wc -l' _ "${CONTAINER_SPOOL}" | tr -d ' \r')"
+  docker compose exec -T mail-server sh -c 'find "$1" -maxdepth 1 -type f \( -name "*.eml" -o -name "*.done" \) -delete' _ "${CONTAINER_SPOOL}"
   log_success "Spool: removed ${spool_count} file(s) from ${SPOOL_DIR}."
 elif [ -d "${SPOOL_DIR}" ]; then
   spool_count="$(find "${SPOOL_DIR}" -maxdepth 1 -type f \( -name '*.eml' -o -name '*.done' \) | wc -l | tr -d ' ')"

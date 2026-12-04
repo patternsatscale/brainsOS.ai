@@ -1,0 +1,13 @@
+<clickhouse>
+  <!-- Per-query limits: spill big GROUP BY / ORDER BY to disk instead of exhausting RAM. -->
+  <profiles>
+    <default>
+      <max_threads>2</max_threads>
+      <max_block_size>8192</max_block_size>
+      <max_memory_usage>805306368</max_memory_usage>
+      <max_bytes_before_external_group_by>268435456</max_bytes_before_external_group_by>
+      <max_bytes_before_external_sort>268435456</max_bytes_before_external_sort>
+      <log_queries>1</log_queries>
+    </default>
+  </profiles>
+</clickhouse>

@@ -18,6 +18,8 @@ def register_telemetry_tools(mcp: FastMCP) -> list[str]:
         TelemetryEvent,
     )
 
+    # Observer pattern: TelemetryBus broadcasts TelemetryEvent instances to attached
+    # observers such as SyntheticEnergyObserver when notify_sync() runs.
     bus = TelemetryBus()
     energy_observer = SyntheticEnergyObserver()
     bus.attach(energy_observer)
@@ -26,6 +28,8 @@ def register_telemetry_tools(mcp: FastMCP) -> list[str]:
     def get_energy_metrics(duration_ms: float = 0.0, tokens: int = 0) -> str:
         """Get energy metrics in mJ."""
         try:
+            # Compute synthetic energy (25 mJ/ms execution + 80 mJ/token inference) when
+            # explicit metrics are passed; otherwise return accumulated observer total.
             if duration_ms > 0 or tokens > 0:
                 calc_mj = (duration_ms * 25.0) + (tokens * 80.0)
             else:
@@ -46,7 +50,7 @@ def register_telemetry_tools(mcp: FastMCP) -> list[str]:
         try:
             event = TelemetryEvent(
                 task_id=task_id if task_id else "ad-hoc",
-                agent_id=os.environ.get("BRAINSOS_AGENT_ID", "brainsos-agent"),
+                agent_id=os.environ.get("BRAINSOS_AGENT_ID") or "brainsos-agent",
                 event_type=event_type,
             )
             bus.notify_sync(event)

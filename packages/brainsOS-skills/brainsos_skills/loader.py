@@ -2,7 +2,9 @@
 Discovery and loading utilities for brainsOS skills.
 """
 
+import logging
 import os
+import shutil
 from pathlib import Path
 from typing import List, Optional
 
@@ -11,6 +13,7 @@ from brainsos_skills.registry import SkillRegistry
 from brainsos_skills.validator import validate_skill_file
 
 BUNDLED_SKILLS_DIR = Path(__file__).parent / "bundled"
+logger = logging.getLogger("brainsos_skills")
 
 
 def discover_skills_in_dir(directory: Path, source_type: SkillSourceType = SkillSourceType.CUSTOM) -> List[Skill]:
@@ -22,27 +25,37 @@ def discover_skills_in_dir(directory: Path, source_type: SkillSourceType = Skill
     if not directory.exists() or not directory.is_dir():
         return skills
 
-    # Search for SKILL.md in direct subdirectories or root
-    for skill_file in directory.glob("**/SKILL.md"):
+    # Sort glob paths for deterministic ordering across Linux ext4 and macOS APFS.
+    for skill_file in sorted(directory.glob("**/SKILL.md")):
         valid, msg, skill = validate_skill_file(skill_file, source_type=source_type)
         if valid and skill is not None:
             skills.append(skill)
+        else:
+            logger.warning("Skipping invalid skill file %s: %s", skill_file, msg)
 
     return skills
+
+
+def _load_dir_into_registry(
+    directory: Path,
+    source_type: SkillSourceType,
+    registry: Optional[SkillRegistry] = None,
+) -> SkillRegistry:
+    """Discover all valid skills in directory and register them (last-layer-wins)."""
+    if registry is None:
+        registry = SkillRegistry()
+
+    for skill in discover_skills_in_dir(directory, source_type=source_type):
+        registry.register(skill, overwrite=True)
+
+    return registry
 
 
 def load_bundled_skills(registry: Optional[SkillRegistry] = None) -> SkillRegistry:
     """
     Load all canonical bundled skills into the provided or new registry.
     """
-    if registry is None:
-        registry = SkillRegistry()
-
-    bundled = discover_skills_in_dir(BUNDLED_SKILLS_DIR, source_type=SkillSourceType.BUNDLED)
-    for skill in bundled:
-        registry.register(skill, overwrite=True)
-
-    return registry
+    return _load_dir_into_registry(BUNDLED_SKILLS_DIR, SkillSourceType.BUNDLED, registry=registry)
 
 
 def load_data_skills(data_skills_dir: Path, registry: Optional[SkillRegistry] = None) -> SkillRegistry:
@@ -50,29 +63,15 @@ def load_data_skills(data_skills_dir: Path, registry: Optional[SkillRegistry] = 
     Load live/proprietary fleet skills from data/skills/ (or $BRAINSOS_DATA_DIR/skills/).
     These take precedence over bundled/default skills.
     """
-    if registry is None:
-        registry = SkillRegistry()
-
-    data_skills = discover_skills_in_dir(data_skills_dir, source_type=SkillSourceType.DATA)
-    for skill in data_skills:
-        registry.register(skill, overwrite=True)
-
-    return registry
+    return _load_dir_into_registry(data_skills_dir, SkillSourceType.DATA, registry=registry)
 
 
 def load_workspace_skills(workspace_root: Path, registry: Optional[SkillRegistry] = None) -> SkillRegistry:
     """
     Load skills from a project's .agents/skills/ directory.
     """
-    if registry is None:
-        registry = SkillRegistry()
-
     skills_dir = workspace_root / ".agents" / "skills"
-    workspace_skills = discover_skills_in_dir(skills_dir, source_type=SkillSourceType.WORKSPACE)
-    for skill in workspace_skills:
-        registry.register(skill, overwrite=True)
-
-    return registry
+    return _load_dir_into_registry(skills_dir, SkillSourceType.WORKSPACE, registry=registry)
 
 
 def load_hierarchical_skills(
@@ -88,11 +87,16 @@ def load_hierarchical_skills(
     if registry is None:
         registry = SkillRegistry()
 
-    # 1. Base skills: check repo_root / config / default_skills, else package bundled
+    # Skill Precedence (Rule 14 Two-Repository Architecture):
+    # Layer 1 loads the core baseline (repo config/default_skills when running from a
+    # checkout, else package-bundled skills). Layer 2 loads fleet/data overrides second
+    # with overwrite=True so private operator customizations win on name collisions.
     if repo_root and (repo_root / "config" / "default_skills").is_dir():
-        default_skills = discover_skills_in_dir(repo_root / "config" / "default_skills", source_type=SkillSourceType.BUNDLED)
-        for skill in default_skills:
-            registry.register(skill, overwrite=True)
+        _load_dir_into_registry(
+            repo_root / "config" / "default_skills",
+            SkillSourceType.BUNDLED,
+            registry=registry,
+        )
     else:
         load_bundled_skills(registry)
 
@@ -118,14 +122,14 @@ def sync_skills_to_workspace(registry: SkillRegistry, target_dir: Path, clean_or
     Export all skills in the registry to standard Antigravity workspace folders:
     <target_dir>/<skill_name>/SKILL.md
     """
-    import shutil
-
     written_files: List[Path] = []
     target_dir.mkdir(parents=True, exist_ok=True)
 
     active_names = {skill.name for skill in registry.list_all()}
 
     if clean_orphans:
+        # Only prune directories that contain a SKILL.md marker so unrelated custom
+        # subdirectories in .agents/skills/ are left untouched.
         for child in target_dir.iterdir():
             if child.is_dir() and child.name not in active_names and (child / "SKILL.md").exists():
                 shutil.rmtree(child)

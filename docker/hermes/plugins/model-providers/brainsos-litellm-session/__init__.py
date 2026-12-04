@@ -71,6 +71,8 @@ def _resolve_agent_virtual_key(session_id: str | None) -> str | None:
         return direct_key or None
 
     # Match registered *_LITELLM_KEY environment entries strictly against anchored ^mail-<agent>- prefix (longest-first).
+    # Anchoring at `^` and sorting longest-first prevents a crafted session ID (e.g. "foo-mail-marvin-1")
+    # or a shorter agent prefix from spoofing another tenant's LiteLLM virtual key.
     candidates: list[tuple[str, str, str]] = []
     for env_name, env_val in os.environ.items():
         if not env_name.endswith("_LITELLM_KEY") or env_name in ("LITELLM_MASTER_KEY", "LITELLM_API_KEY"):

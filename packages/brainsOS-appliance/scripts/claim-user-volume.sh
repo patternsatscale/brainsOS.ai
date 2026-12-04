@@ -195,7 +195,9 @@ detect_unmounted_ebs_device() {
     fi
   fi
 
-  # 1. Check standard EC2 attachment symlink aliases first (/dev/sdf, /dev/xvdf)
+  # 1. Check standard EC2 attachment symlink aliases first (/dev/sdf, /dev/xvdf).
+  # Nitro EC2 maps EBS volumes onto NVMe namespaces (/dev/nvme1n1) and creates udev symlinks;
+  # comparing readlink -f against root_disk/root_real prevents ever touching the OS root volume.
   local alias_dev resolved_alias
   for alias_dev in /dev/sdf /dev/xvdf /dev/sdg /dev/xvdg; do
     if [ -b "${alias_dev}" ]; then
@@ -246,7 +248,10 @@ detect_unmounted_ebs_device() {
 }
 
 # ------------------------------------------------------------------------------
-# Helper: Fail-closed filesystem check; formats ONLY confirmed blank volumes
+# Helper: Fail-closed filesystem check; formats ONLY confirmed blank volumes.
+# Requiring BOTH `blkid` and `blkid -p` to return exit code 2 (zero superblock
+# or partition table signatures, and zero stdout) ensures an I/O error or
+# unreadable header never tricks the script into formatting an existing volume.
 # ------------------------------------------------------------------------------
 ensure_device_filesystem() {
   local dev="$1"
@@ -412,6 +417,9 @@ if [ ! -f "${MOUNT_PATH}/.env" ]; then
     ln -sfn "${MOUNT_PATH}/.brainsos-initialized" "${REPO_ROOT}/.brainsos-initialized"
   fi
 else
+  # Resume mode: the EBS volume already holds an initialized .env and stateful DB volumes.
+  # Updating only host-local keys (IMDSv2 IP/instance-id, compose/litellm paths, optional domain)
+  # lets the warm-standby VM adopt the user's storage without breaking Postgres/Authentik passwords.
   log_info "Existing user environment detected at ${MOUNT_PATH}/.env — resuming persistent state (preserving DB/service credentials)."
 
   # Query current host IMDSv2 for updated instance ID, IPs, and region
@@ -548,6 +556,8 @@ fi
 
 if [ "${SKIP_SERVICE_START}" != true ] && [ "${SKIP_HEALTH_WAIT}" != true ]; then
   log_info "Waiting up to ${HEALTH_TIMEOUT}s for ingress health gate (${HEALTH_URL})..."
+  # Any TLS-terminating HTTP response (200, 3xx redirect to Authentik SSO, or 401 unauthorized)
+  # proves Caddy + outpost routing are up and ready to serve the tenant.
   DEADLINE=$(( $(date +%s) + HEALTH_TIMEOUT ))
   HEALTH_OK=false
   LAST_HTTP="000"

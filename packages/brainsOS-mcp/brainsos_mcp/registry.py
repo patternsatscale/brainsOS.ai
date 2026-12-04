@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 from typing import TYPE_CHECKING, Callable
 
@@ -23,9 +24,12 @@ def discover_and_register_capabilities(mcp: FastMCP) -> dict[str, list[str]]:
     """Dynamically discover, load, and register capabilities across available brainsOS packages."""
     registered: dict[str, list[str]] = {}
 
+    # Dynamic plugin discovery: ImportError logs a warning so minimal installs can omit
+    # optional packages, while unexpected errors log with traceback so one broken module
+    # degrades gracefully instead of crashing the whole MCP server.
     for domain, module_path, func_name in MODULE_PROVIDERS:
         try:
-            mod = __import__(module_path, fromlist=[func_name])
+            mod = importlib.import_module(module_path)
             func: Callable[[FastMCP], list[str]] = getattr(mod, func_name)
             tool_names = func(mcp)
             registered[domain] = tool_names

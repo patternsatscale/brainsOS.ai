@@ -6,10 +6,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import yaml
 from pydantic import BaseModel, Field
 
 
 class SkillSourceType(str, Enum):
+    # Provenance hierarchy: BUNDLED < WORKSPACE/CUSTOM < DATA fleet overrides ($BRAINSOS_DATA_DIR/skills/).
     BUNDLED = "bundled"
     WORKSPACE = "workspace"
     CUSTOM = "custom"
@@ -45,8 +47,9 @@ class Skill(BaseModel):
 
     def matches_trigger(self, prompt: str) -> bool:
         """Check if a prompt contains any of the skill's triggers."""
+        # Normalize to lowercase once, then check direct '/<name>' or '<name>' invocation
+        # before scanning custom keyword triggers.
         lower_prompt = prompt.lower().strip()
-        # Direct check on skill name (e.g. /plan:design or plan-design)
         if f"/{self.name}" in lower_prompt or self.name in lower_prompt:
             return True
         for trigger in self.metadata.triggers:
@@ -64,8 +67,6 @@ class Skill(BaseModel):
 
     def to_skill_md(self) -> str:
         """Format the skill into standard Antigravity SKILL.md format with YAML frontmatter."""
-        import yaml
-
         frontmatter_dict: Dict[str, Any] = {
             "name": self.metadata.name,
             "description": self.metadata.description,
@@ -77,5 +78,6 @@ class Skill(BaseModel):
         if self.metadata.triggers:
             frontmatter_dict["triggers"] = self.metadata.triggers
 
+        # sort_keys=False preserves insertion order so generated frontmatter stays human-readable.
         yaml_str = yaml.dump(frontmatter_dict, sort_keys=False).strip()
         return f"---\n{yaml_str}\n---\n\n{self.markdown_body.strip()}\n"

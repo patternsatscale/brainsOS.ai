@@ -159,6 +159,45 @@ def inspect_existing_records(
         raise
 
 
+def _verify_and_check_record(
+    route53_client: Any,
+    zone_id: str,
+    record_fqdn: str,
+    clean_ip: str,
+    clean_instance: str,
+    force: bool,
+    owner_secret: Optional[str],
+    accepted_fallback_claim: Optional[str] = None,
+) -> Tuple[str, Optional[str], bool]:
+    """Compute HMAC claim, verify non-hijack ownership, and return (expected_claim, existing_ip, unchanged)."""
+    expected_claim = compute_owner_claim(
+        record_fqdn, zone_id, clean_instance, owner_secret=owner_secret
+    )
+    existing_ip, existing_claim, list_ok = inspect_existing_records(
+        route53_client, zone_id, record_fqdn
+    )
+
+    def _claim_matches(found: str) -> bool:
+        return hmac.compare_digest(found, expected_claim) or (
+            accepted_fallback_claim is not None
+            and hmac.compare_digest(found, accepted_fallback_claim)
+        )
+
+    if list_ok and not force and existing_claim and not _claim_matches(existing_claim):
+        raise PermissionError(
+            f"DNS record {record_fqdn!r} is already owned by EC2 instance claim {existing_claim!r}. "
+            "Refusing to overwrite without --force / BRAINSOS_ROUTE53_FORCE=true."
+        )
+
+    unchanged = bool(
+        list_ok
+        and existing_ip == clean_ip
+        and existing_claim is not None
+        and _claim_matches(existing_claim)
+    )
+    return expected_claim, existing_ip, unchanged
+
+
 def sync_route53_record(
     route53_client: Any,
     domain: str,
@@ -200,59 +239,30 @@ def sync_route53_record(
     if not clean_zone:
         clean_zone = discover_zone_id(route53_client, fqdn)
 
-    expected_claim = compute_owner_claim(
-        fqdn, clean_zone, clean_instance, owner_secret=owner_secret
+    expected_claim, existing_ip, primary_unchanged = _verify_and_check_record(
+        route53_client=route53_client,
+        zone_id=clean_zone,
+        record_fqdn=fqdn,
+        clean_ip=clean_ip,
+        clean_instance=clean_instance,
+        force=force,
+        owner_secret=owner_secret,
     )
-    existing_ip, existing_claim, list_ok = inspect_existing_records(
-        route53_client, clean_zone, fqdn
-    )
-
-    if list_ok and not force:
-        if existing_claim and not hmac.compare_digest(existing_claim, expected_claim):
-            raise PermissionError(
-                f"DNS record {fqdn!r} is already owned by EC2 instance claim {existing_claim!r}. "
-                "Refusing to overwrite without --force / BRAINSOS_ROUTE53_FORCE=true."
-            )
 
     api_expected_claim = ""
-    api_existing_ip: Optional[str] = None
-    api_existing_claim: Optional[str] = None
-    api_list_ok = False
+    api_unchanged = True
     if api_fqdn:
-        api_expected_claim = compute_owner_claim(
-            api_fqdn, clean_zone, clean_instance, owner_secret=owner_secret
+        api_expected_claim, _, api_unchanged = _verify_and_check_record(
+            route53_client=route53_client,
+            zone_id=clean_zone,
+            record_fqdn=api_fqdn,
+            clean_ip=clean_ip,
+            clean_instance=clean_instance,
+            force=force,
+            owner_secret=owner_secret,
+            accepted_fallback_claim=expected_claim,
         )
-        api_existing_ip, api_existing_claim, api_list_ok = inspect_existing_records(
-            route53_client, clean_zone, api_fqdn
-        )
-        if api_list_ok and not force and api_existing_claim:
-            if not (
-                hmac.compare_digest(api_existing_claim, api_expected_claim)
-                or hmac.compare_digest(api_existing_claim, expected_claim)
-            ):
-                raise PermissionError(
-                    f"DNS record {api_fqdn!r} is already owned by EC2 instance claim {api_existing_claim!r}. "
-                    "Refusing to overwrite without --force / BRAINSOS_ROUTE53_FORCE=true."
-                )
 
-    primary_unchanged = bool(
-        list_ok
-        and existing_ip == clean_ip
-        and existing_claim
-        and hmac.compare_digest(existing_claim, expected_claim)
-    )
-    api_unchanged = (
-        not api_fqdn
-        or (
-            api_list_ok
-            and api_existing_ip == clean_ip
-            and api_existing_claim is not None
-            and (
-                hmac.compare_digest(api_existing_claim, api_expected_claim)
-                or hmac.compare_digest(api_existing_claim, expected_claim)
-            )
-        )
-    )
     if primary_unchanged and api_unchanged:
         res_unchanged: dict[str, Any] = {
             "status": "unchanged",
@@ -343,7 +353,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--ip", default=os.environ.get("BRAINSOS_PUBLIC_IPV4", ""), help="Public IPv4 address")
     parser.add_argument("--zone-id", default=os.environ.get("BRAINSOS_ROUTE53_ZONE_ID", ""), help="Route 53 Hosted Zone ID (Z...)")
     parser.add_argument("--instance-id", default=os.environ.get("BRAINSOS_INSTANCE_ID", ""), help="EC2 Instance ID for metadata reporting")
-    parser.add_argument("--ttl", type=int, default=int(os.environ.get("BRAINSOS_ROUTE53_TTL", "60")), help="DNS record TTL in seconds (default: 60)")
+    parser.add_argument("--ttl", type=int, default=int((os.environ.get("BRAINSOS_ROUTE53_TTL") or "").strip() or "60"), help="DNS record TTL in seconds (default: 60)")
     parser.add_argument(
         "--force",
         action="store_true",

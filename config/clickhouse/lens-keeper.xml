@@ -1,4 +1,9 @@
 <clickhouse>
+  <!--
+    ClickHouse Keeper: lightweight, ZooKeeper-compatible Raft coordinator embedded
+    inside ClickHouse. LiteLLM Lens uses its `/lens/keeper-map` prefix to store small
+    coordination state and deduplication metadata without running a separate Java ZooKeeper JVM.
+  -->
   <keeper_server>
     <tcp_port>9181</tcp_port>
     <server_id>1</server_id>
@@ -8,6 +13,7 @@
       <operation_timeout_ms>10000</operation_timeout_ms>
       <quorum_reads>true</quorum_reads>
     </coordination_settings>
+    <!-- Bind Raft consensus strictly to 127.0.0.1 so Keeper is unreachable from other containers. -->
     <raft_configuration>
       <server>
         <id>1</id>

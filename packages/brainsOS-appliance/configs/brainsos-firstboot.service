@@ -1,3 +1,5 @@
+# One-shot first-boot provisioner that populates .env and .brainsos-initialized
+# before the container stack starts, then self-skips on subsequent reboots.
 [Unit]
 Description=brainsOS First Boot Appliance Provisioner & IMDSv2 Cloud-Init
 Documentation=https://brainsos.ai

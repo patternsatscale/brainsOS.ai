@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 
 import httpx
 
@@ -11,6 +11,16 @@ from brainsos_runner.clients.base import RunnerClient
 from brainsos_runner.models import AgentTurnRequest, AgentTurnResponse
 
 logger = logging.getLogger(__name__)
+
+
+def _failed_response(
+    run_id: str,
+    message: str,
+    *,
+    status: Literal["failed", "timed_out"] = "failed",
+) -> AgentTurnResponse:
+    """Build a standardized failed/timed_out AgentTurnResponse."""
+    return AgentTurnResponse(run_id=run_id, status=status, output_text="", error_message=message)
 
 
 class WarmHttpRunnerClient(RunnerClient):
@@ -76,6 +86,8 @@ class WarmHttpRunnerClient(RunnerClient):
         if self.auth_token:
             req_headers["X-Runner-Token"] = self.auth_token
 
+        # Retry transient 502/503/504 gateway errors and connection drops with exponential
+        # backoff (backoff_factor * 2**attempt); fail immediately on non-retryable 4xx or timeout.
         for attempt in range(self.max_retries + 1):
             try:
                 response = await client.post(
@@ -85,7 +97,6 @@ class WarmHttpRunnerClient(RunnerClient):
                     timeout=httpx.Timeout(timeout_sec),
                 )
 
-                # Check for transient gateway/server errors eligible for retry
                 if response.status_code in {502, 503, 504}:
                     if attempt < self.max_retries:
                         sleep_time = self.backoff_factor * (2**attempt)
@@ -99,31 +110,25 @@ class WarmHttpRunnerClient(RunnerClient):
                         )
                         await asyncio.sleep(sleep_time)
                         continue
-                    else:
-                        return AgentTurnResponse(
-                            run_id=request.run_id,
-                            status="failed",
-                            output_text="",
-                            error_message=f"Runner returned HTTP {response.status_code}: {response.text}",
-                        )
+                    return _failed_response(
+                        request.run_id,
+                        f"Runner returned HTTP {response.status_code}: {response.text}",
+                    )
 
                 if response.status_code != 200:
-                    return AgentTurnResponse(
-                        run_id=request.run_id,
-                        status="failed",
-                        output_text="",
-                        error_message=f"Runner returned HTTP {response.status_code}: {response.text}",
+                    return _failed_response(
+                        request.run_id,
+                        f"Runner returned HTTP {response.status_code}: {response.text}",
                     )
 
                 data = response.json()
                 return AgentTurnResponse.model_validate(data)
 
             except (httpx.TimeoutException, asyncio.TimeoutError):
-                return AgentTurnResponse(
-                    run_id=request.run_id,
+                return _failed_response(
+                    request.run_id,
+                    f"Turn execution timed out after {timeout_sec}s",
                     status="timed_out",
-                    output_text="",
-                    error_message=f"Turn execution timed out after {timeout_sec}s",
                 )
             except (httpx.ConnectError, httpx.RemoteProtocolError) as err:
                 if attempt < self.max_retries:
@@ -138,23 +143,11 @@ class WarmHttpRunnerClient(RunnerClient):
                     )
                     await asyncio.sleep(sleep_time)
                     continue
-                return AgentTurnResponse(
-                    run_id=request.run_id,
-                    status="failed",
-                    output_text="",
-                    error_message=f"Connection failed after {self.max_retries} retries: {err}",
+                return _failed_response(
+                    request.run_id,
+                    f"Connection failed after {self.max_retries} retries: {err}",
                 )
             except Exception as exc:
-                return AgentTurnResponse(
-                    run_id=request.run_id,
-                    status="failed",
-                    output_text="",
-                    error_message=f"Unexpected error executing turn: {exc}",
-                )
+                return _failed_response(request.run_id, f"Unexpected error executing turn: {exc}")
 
-        return AgentTurnResponse(
-            run_id=request.run_id,
-            status="failed",
-            output_text="",
-            error_message="Exhausted maximum retry attempts",
-        )
+        return _failed_response(request.run_id, "Exhausted maximum retry attempts")

@@ -8,7 +8,7 @@ This document establishes the mandatory protocol for AI agents (and human develo
 - **Development Workstation**: **macOS (Apple Silicon)** providing native ARM64 container parity.
 - **Portability Rules**:
   - All Docker images must run natively on ARM64 without emulation.
-  - Storage paths are parameterized via `.env`: `./data/agent_memories` for local macOS development, `/data/brainsos/agent_memories` on the production GX10.
+  - Storage paths are parameterized via `.env` (`BRAINSOS_DATA_DIR`): `./data` (e.g. `./data/agents/<tenant_id>/memories`) for local macOS development, `/data/brainsos` on the production GX10 (with legacy `agent_memories` overrides supported).
   - Hardware package pinning (`apt-mark hold`) applies only on Linux/DGX OS (safely bypassed on macOS in `scripts/setup/setup-host.sh`).
 - **Architectural Reference**: Agents must consult [README.md](README.md) for full plane topology and system specifications.
 - **Out of Scope**: All experimental documentation, persona critiques, and lab work reside exclusively within the private fleet repository (`${BRAINSOS_DATA_DIR}/docs/lab-work/`) under the Two-Repository Architecture (Rule 14) and are **excluded from all platform core coding work**. See Rule 11.
@@ -50,7 +50,7 @@ Before submitting work or opening a PR, the agent **must** run the verification 
 - **Documentation & Static Asset Exemption**: If the task is purely documentation, specs, or static asset additions, **skip all test script executions** (see Rule 13).
 - **Environment Gate**: If no `.env` file exists on the host, **STOP**—the machine is an unconfigured repository clone and must not run execution or verification scripts.
 - **Script-First Validation**: When verifying functional code, always test via repository scripts (`./scripts/verify/*.sh`, `./scripts/setup/*.sh`, `./scripts/control/*.sh`) rather than one-off manual Docker or terminal commands.
-- Shell syntax & linting: `find scripts -type f -name "*.sh" -exec bash -n {} +`
+- Shell syntax & linting: `find scripts packages/brainsOS-appliance -type f -name "*.sh" -exec bash -n {} +` (plus `./scripts/verify/verify-no-private-refs.sh`)
 - Docker Compose configuration: `docker compose config`
 - Any service-specific validations (e.g. Caddy validate, API tests).
 
@@ -79,7 +79,7 @@ The walkthrough document must record:
 2. **Acceptance Criteria Verification**: Evidence that all checkboxes in the ticket are satisfied.
 3. **Automated & Manual Test Logs**: Exact terminal commands and outputs validating functionality.
 4. **Follow-Up / Backlog Items**: Any edge cases or out-of-scope ideas discovered during the task.
-5. **Local Web Preview URLs**: For tickets touching web applications, canvases, portals, or frontend UI components (e.g. `data/agent_apps/cindypawford/`), the agent must ensure a local preview server is running and explicitly provide clickable localhost and LAN URLs with instructions on specific rendering and interaction points to test (including mobile viewport emulation).
+5. **Local Web Preview URLs**: For tickets touching web applications, canvases, portals, or frontend UI components (e.g. `packages/brainsOS-portal/` or `data/agents/bawtford/apps/cindypawford/`, legacy `data/agent_apps/cindypawford/`), the agent must ensure a local preview server is running and explicitly provide clickable localhost and LAN URLs with instructions on specific rendering and interaction points to test (including mobile viewport emulation).
 
 > [!IMPORTANT]
 > **Internal Pre-Commit Review Gate**:
@@ -178,9 +178,10 @@ Agents must never violate the following zero-trust operational boundaries:
 - **Test the Scripts, Not One-Offs**: When debugging or verifying functionality, agents must execute the scripts themselves (e.g. `./scripts/setup/setup-hermes.sh`, `./scripts/verify/verify-hermes.sh`, `./scripts/control/backup.sh`). If a behavior needs adjustment, update the underlying script, Dockerfile, or configuration file, and re-run the script to validate the fix.
 - **The GX10 Reproducibility Guarantee**: Anyone cloning the repository onto a fresh host (macOS development workstation or production ASUS Ascent GX10 appliance) must be able to achieve a 100% identical, functional state solely by executing the documented scripts in `scripts/`. If a step requires manual human intervention or undocumented Docker commands, the implementation is considered defective.
 - **Script Organization & Domain Separation**: Operational scripts are organized strictly into domain-specific subdirectories under `scripts/`:
-  - `scripts/setup/`: Host, container, memory, and network provisioning.
-  - `scripts/control/`: Runtime lifecycle, fleet sync, backups, and emergency kill-switch.
-  - `scripts/verify/`: Automated test harnesses and verification suites.
+  - `scripts/lib/`: Shared Bash helper library (`common.sh`; regular file, zero symlinks—standalone-tested scripts must keep an inline fallback when `scripts/lib/` is absent in `tmp_path` fixtures).
+  - `scripts/setup/`: Host, container, memory, network, and IMDS guard provisioning.
+  - `scripts/control/`: Runtime lifecycle, AMI builds, updates, backups, and emergency kill-switch.
+  - `scripts/verify/`: Automated test harnesses, verification suites, and shared verification helpers (`scripts/verify/helpers/{ami_common.sh,compose_env.sh,browser_e2e.py}`).
   - `scripts/apps/<app_id>/`: Application-specific deployment and management scripts.
   All scripts dynamically discover `REPO_ROOT` so they function identically across environments.
 - **Strictly No Symbolic Links**: The repository strictly forbids symbolic links (`symlinks`). All scripts, configurations, templates, and documentation must reside in and reference their canonical filesystem locations directly. Compatibility symlinks across directories are strictly prohibited to ensure maximum portability across host operating systems (Linux and macOS) and container bind mounts.
@@ -205,7 +206,7 @@ Agents must never violate the following zero-trust operational boundaries:
 - **The Boundary Is Reciprocal**: Claude does not write application code, scripts, configuration or infrastructure in this repository, and does not write binding documents into the repository proper. Coding agents do not write the project record.
 
 ### Rule 12: Sub-Agent Persona Isolation & Code Quality Protection
-- **Decoupled Persona Hierarchy**: Primary conversational agents operate under centralized personas (`config/default_souls/<agent_id>.md` or live override `data/souls/<agent_id>.md`), while specialized execution sub-agents operate under dedicated dot-namespaced prompts at `config/default_souls/<agent_id>.<subagent_id>.md` (or `data/souls/<agent_id>.<subagent_id>.md`), resolved via `brainsos_agent.souls.resolve_soul` across all runtime runners.
+- **Decoupled Persona Hierarchy**: Primary conversational agents operate under agent-centric personas (`config/default_agents/<agent_id>/SOUL.md` or live override `${BRAINSOS_DATA_DIR}/agents/<agent_id>/SOUL.md`), while specialized execution sub-agents operate under dedicated prompts at `config/default_agents/<agent_id>/subagents/<subagent_id>.md` (or live override `${BRAINSOS_DATA_DIR}/agents/<agent_id>/subagents/<subagent_id>.md`, with legacy `data/souls/` compatibility fallback), resolved via dot-namespaced `<agent_id>.<subagent_id>` calls to `brainsos_agent.souls.resolve_soul` across all runtime runners.
 - **Supervisory Orchestration Without Code Contamination**: Primary conversational agents act as Creative Directors / Orchestrators with full visibility into `/app/html`, Git, and project tools, formulating structured technical parameters (`feature_name`, `specification`, `target_files`, `design_tokens`) to trigger specialized sub-agents. Conversational agents must **never** generate raw production code contaminated with conversational banter, roleplay, canine humor, or markdown code fences.
 - **Automated Quality Gates & Sanitization**: All code generated by sub-agents must pass automated linting and sanitization (fences stripped, conversational text removed, `node -c` syntax validation) before writing to target filesystems. Sub-agent execution briefs and diffs must be logged to `/memories/logs/` in human-auditable Open Knowledge Format (OKF) Markdown (Rule 1).
 

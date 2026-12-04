@@ -80,7 +80,8 @@ class WorkQueue:
         await self.backend.clear(self.name)
 
 
-# Global named queue registry
+# Global named queue registry: get_queue() returns a singleton WorkQueue per name so
+# producers and workers share one backend instance; clear_registry() resets state between tests.
 _QUEUES: dict[str, WorkQueue] = {}
 _DEFAULT_BACKEND: QueueBackend | None = None
 

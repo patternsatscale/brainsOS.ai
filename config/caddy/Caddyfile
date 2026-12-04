@@ -1,6 +1,14 @@
+# ==============================================================================
+# brainsOS: Primary Reverse Proxy & Single-Origin Ingress (Caddyfile)
+# Kept intentionally self-contained (alongside Caddyfile.appliance) so unit/E2E
+# tests and appliance overlays can mount or inspect either file independently.
+# `admin off` disables Caddy's local JSON admin API so containers cannot mutate routes.
+# ==============================================================================
 {
 	admin off
+	# Disable automatic port-80 -> 443 HTTP redirects here because local dev/test harnesses bind both ports.
 	auto_https disable_redirects
+	# Run `replace` (OpenBao dark CSS injection) AFTER `encode` middleware ordering so compressed responses are handled properly.
 	order replace after encode
 }
 
@@ -12,6 +20,8 @@ import tls_policy.caddy
 # ==============================================================================
 # Authentik Identity Provider & Forward Auth Gateway Snippets (ALB OIDC + Outpost)
 # ==============================================================================
+# Strip all trusted identity headers sent by external clients BEFORE forward_auth runs;
+# otherwise an attacker could spoof `X-Authentik-Username: admin` directly in HTTP headers.
 (strip_auth_identity_headers) {
 	request_header -X-Authentik-Username
 	request_header -X-Authentik-Groups
@@ -26,6 +36,9 @@ import tls_policy.caddy
 	request_header -X-Real-IP
 }
 
+# Local Authentik Outpost gate (when AWS ALB OIDC is disabled): strips any untrusted
+# X-Amzn-Oidc-Data header, forwards auth check to Authentik, and fails closed to 503
+# during cold-boot outpost warmup or if Authentik accidentally redirects to 0.0.0.0.
 (portal_auth_gate_false) {
 	route {
 		request_header -X-Amzn-Oidc-Data
@@ -169,6 +182,8 @@ import tls_policy.caddy
 	}
 }
 
+# Restricts sensitive admin routes (/editor, /git, /secrets, /runner, /proxy/ui) to
+# users belonging to the `authentik Admins` group (returns HTTP 403 otherwise).
 (authentik_admin_forward_auth) {
 	route {
 		import authentik_forward_auth
@@ -244,6 +259,8 @@ import tls_policy.caddy
 (litellm_external_virtual_key_gateway) {
 	route {
 		import strip_auth_identity_headers
+		# Strip browser cookies so external API calls cannot piggyback on SSO sessions,
+		# and cap request bodies at 10MB to prevent memory exhaustion on the gateway.
 		request_header -Cookie
 		request_body {
 			max_size 10MB

@@ -36,16 +36,27 @@ class SyntheticEnergyObserver:
     @classmethod
     def calculate_energy(cls, duration_ms: float = 0.0, tokens: int = 0) -> float:
         """Compute synthetic energy consumption in millijoules."""
+        # Clamp negative inputs at 0.0 / 0 so clock skew or malformed metadata
+        # can never subtract energy from cumulative accounting totals.
         duration = max(0.0, float(duration_ms))
         toks = max(0, int(tokens))
         return (duration * cls.MS_COEFFICIENT) + (toks * cls.TOKEN_COEFFICIENT)
 
     def on_telemetry(self, event: TelemetryEvent) -> None:
         """Compute synthetic energy for completed/executed tasks and record metrics."""
-        duration_ms = float(event.metadata.get("duration_ms", 0.0))
-        tokens = int(
-            event.metadata.get("tokens") or event.metadata.get("total_tokens") or event.metadata.get("token_count", 0)
+        # Use `or 0.0` / `or 0` so an explicit `{"duration_ms": None}` value
+        # falls back safely instead of raising TypeError inside float()/int().
+        duration_ms = float(event.metadata.get("duration_ms") or 0.0)
+        raw_tokens = (
+            event.metadata.get("tokens")
+            if event.metadata.get("tokens") is not None
+            else (
+                event.metadata.get("total_tokens")
+                if event.metadata.get("total_tokens") is not None
+                else event.metadata.get("token_count")
+            )
         )
+        tokens = int(raw_tokens or 0)
 
         computed_mj = self.calculate_energy(duration_ms=duration_ms, tokens=tokens)
         event.energy_millijoules = computed_mj

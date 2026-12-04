@@ -15,36 +15,43 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[1;33m'
+  BLUE='\033[0;34m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  brainsos_load_env() {
+    local env_file="${1:-${REPO_ROOT}/.env}"
+    if [ ! -f "${env_file}" ]; then
+      log_error "Precondition Failed (Rule 13): No .env file present in repository root."
+      log_error "This machine is an unconfigured repository clone and must not run verification."
+      exit 1
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    source "${env_file}"
+    set +a
+  }
+fi
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
-
-echo -e "${BOLD}=================================================================${NC}"
-echo -e "${BOLD} brainsOS: SOGo Groupware & CalDAV Alarms Test Suite        ${NC}"
-echo -e "${BOLD}=================================================================${NC}"
+echo -e "${BOLD:-}=================================================================${NC:-}"
+echo -e "${BOLD:-} brainsOS: SOGo Groupware & CalDAV Alarms Test Suite        ${NC:-}"
+echo -e "${BOLD:-}=================================================================${NC:-}"
 
 # ------------------------------------------------------------------------------
 # 0. Rule 13 Precondition: Mandatory .env check
 # ------------------------------------------------------------------------------
-if [ ! -f "${REPO_ROOT}/.env" ]; then
-    log_error "Precondition Failed (Rule 13): No .env file present in repository root."
-    log_error "This machine is an unconfigured repository clone and must not run verification."
-    exit 1
-fi
-
-set -a
-# shellcheck disable=SC1091
-source "${REPO_ROOT}/.env"
-set +a
+brainsos_load_env "${REPO_ROOT}/.env"
 
 SOGO_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-(app-|net-)?sogo$' | head -n 1 || echo 'brainsos-app-sogo')"
 SOGO_DB_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-(app-)?sogo-db$' | head -n 1 || echo 'brainsos-app-sogo-db')"
@@ -174,12 +181,16 @@ for u in admin operator terrastella bawtford marvin; do
 done
 log_success "Multi-tenant account directory verified: ${USER_COUNT} identities registered."
 
-# Verify live SOGo authentication using .env credentials
+# Verify live SOGo authentication using .env credentials.
+# Why: Pass ADMIN_PASS as an environment prefix before `python3` (not an argv
+# token) so `ps` process listings never expose it, and use `json.dumps` to
+# safely escape special password characters inside a single-quoted `-c` script.
 ADMIN_PASS="${ADMIN_MAIL_PASSWORD:?ADMIN_MAIL_PASSWORD must be set in .env}"
+AUTH_PAYLOAD=$(ADMIN_PASS="${ADMIN_PASS}" python3 -c 'import json, os; print(json.dumps({"userName": "admin@brainsos.local", "password": os.environ["ADMIN_PASS"]}))')
 AUTH_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
     -H "Content-Type: application/json" \
     -H "Accept: application/json" \
-    -d "{\"userName\": \"admin@brainsos.local\", \"password\": \"${ADMIN_PASS}\"}" \
+    -d "${AUTH_PAYLOAD}" \
     "http://127.0.0.1:${SOGO_PORT}/SOGo/connect" || true)
 
 if [ "${AUTH_HTTP_CODE}" != "200" ]; then
@@ -215,13 +226,25 @@ log_success "Calendar alarm dispatcher verified ready."
 # ------------------------------------------------------------------------------
 log_info "Step 7: Auditing Memory Plane Purity for Zero SOGo/Database Leakage (Rule 1)..."
 MEMORIES_DIR="${BRAINSOS_AGENT_MEMORIES_DIR:-${REPO_ROOT}/data/agent_memories}"
-LEAKS=$(find "${MEMORIES_DIR}" -type f \( -name "*.db" -o -name "*sogo*" -o -name "*.sqlite" -o -name "*.ics" \) 2>/dev/null || true)
+AGENTS_DIR="${BRAINSOS_AGENTS_DIR:-${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}/agents}"
+SCAN_DIRS=()
+[ -d "${MEMORIES_DIR}" ] && SCAN_DIRS+=("${MEMORIES_DIR}")
+if [ -d "${AGENTS_DIR}" ]; then
+    while IFS= read -r _mem; do
+        [ -n "${_mem}" ] && SCAN_DIRS+=("${_mem}")
+    done < <(find "${AGENTS_DIR}" -mindepth 2 -maxdepth 2 -type d -name "memories" 2>/dev/null || true)
+fi
+
+LEAKS=""
+if [ "${#SCAN_DIRS[@]}" -gt 0 ]; then
+    LEAKS=$(find "${SCAN_DIRS[@]}" -type f \( -name "*.db" -o -name "*sogo*" -o -name "*.sqlite" -o -name "*.ics" \) 2>/dev/null || true)
+fi
 if [ -n "${LEAKS}" ]; then
-    log_error "Memory plane purity violation: Forbidden sogo/db/ics files found in ${MEMORIES_DIR}:"
+    log_error "Memory plane purity violation: Forbidden sogo/db/ics files found in memory plane:"
     echo "${LEAKS}"
     exit 1
 fi
-log_success "Memory plane purity verified: ZERO SOGo, DB, or calendar artifacts in ${MEMORIES_DIR}."
+log_success "Memory plane purity verified: ZERO SOGo, DB, or calendar artifacts in memory plane."
 
 # ------------------------------------------------------------------------------
 # 8. Memory Footprint Benchmark (Rule 3)

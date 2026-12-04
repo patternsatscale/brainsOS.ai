@@ -168,8 +168,6 @@ async def test_agent_loop():
             workspace_root=ws_dir,
         )
 
-        adapter = HermesMailAdapter()
-
         # Step 1 Inbound Email
         thread_root_id = "<math-calc-001@brainsos.local>"
         inbound_1 = ParsedInboundEmail(
@@ -219,7 +217,6 @@ async def test_agent_loop():
         assert turns[2]["content"] == "Step 2: Take previous result and multiply by 10."
 
         # Simulate outbound turn 2 reply with header formatting
-        client = BrainsOSMailClient(smtp_host="127.0.0.1", username=profile.email)
         # Verify subject cleaning prevents "Re: Re: "
         clean_subj = "Re: Sequential Calculation"
         out_2 = OutboundEmail(

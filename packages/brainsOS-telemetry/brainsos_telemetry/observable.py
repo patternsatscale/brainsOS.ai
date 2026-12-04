@@ -45,6 +45,8 @@ class TelemetryBus:
 
     async def notify(self, event: TelemetryEvent) -> None:
         """Asynchronously dispatch a telemetry event to all attached observers."""
+        # Iterate over a shallow copy (`list(...)`) so an observer calling attach()
+        # or detach() during notification never mutates the list mid-loop.
         for observer in list(self._observers):
             try:
                 res = observer.on_telemetry(event)
@@ -55,12 +57,15 @@ class TelemetryBus:
 
     def notify_sync(self, event: TelemetryEvent) -> None:
         """Synchronously dispatch a telemetry event to synchronous observers."""
+        # Snapshot the observer list for mutation safety (same reason as notify()).
         for observer in list(self._observers):
             try:
                 res = observer.on_telemetry(event)
                 if inspect.isawaitable(res):
                     coro = cast("Coroutine[Any, Any, Any]", res)
                     try:
+                        # If called from inside an active asyncio event loop (e.g. FastAPI),
+                        # `asyncio.run()` would fail; schedule as a background task instead.
                         loop = asyncio.get_running_loop()
                         loop.create_task(coro)
                     except RuntimeError:

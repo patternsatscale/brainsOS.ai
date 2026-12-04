@@ -1,9 +1,15 @@
+/**
+ * brainsOS System Terminal & BYOK Chat Bootstrap Extension for code-server.
+ * Ensures LiteLLM-backed Chat models appear without a GitHub Copilot login,
+ * prunes noisy sidebar panels, and opens a System Terminal rooted at /data.
+ */
 const vscode = require('vscode');
 const fs = require('fs');
 
+// VS Code's built-in Chat UI hides the model picker unless specific internal context keys
+// are set. Setting these tells the UI that BYOK ("Bring Your Own Key") LiteLLM models are ready.
 const CHAT_CONTEXT_KEYS = [
   ['github.copilot.hasByokModels', true],
-  [' nonCopilotLanguageModelsAreUserSelectable', true],
   ['nonCopilotLanguageModelsAreUserSelectable', true],
   ['github.copilot.interactiveSession.disabled', false],
   ['github.copilot.interactiveSession.gitHubLoginFailed', false],
@@ -23,6 +29,8 @@ function assertChatByokContext(forceSyncUserdata = false) {
   }
 
   try {
+    // In browser-based code-server, user settings live in a virtual `vscode-userdata` store
+    // (IndexedDB) rather than reading the container disk directly; mirror chatLanguageModels.json there.
     const lmPath = '/home/coder/.local/share/code-server/User/chatLanguageModels.json';
     if (fs.existsSync(lmPath) && vscode.workspace && vscode.workspace.fs) {
       const contentBuf = fs.readFileSync(lmPath);
@@ -41,6 +49,7 @@ function assertChatByokContext(forceSyncUserdata = false) {
   } catch (_) {}
 }
 
+// Hide auxiliary Explorer panels that add clutter in an appliance workspace.
 function pruneExplorerViews() {
   const viewsToPrune = [
     'outline',
@@ -61,6 +70,7 @@ function pruneExplorerViews() {
 }
 
 function activate(context) {
+  // Re-apply context keys across startup delays so late-activating Chat extensions do not overwrite them.
   assertChatByokContext(true);
   for (const delayMs of [2000, 5000, 15000]) {
     setTimeout(() => assertChatByokContext(delayMs === 2000), delayMs);
@@ -74,6 +84,7 @@ function activate(context) {
     }
   }
 
+  // Open an editor-area System Terminal at /data once the workbench finishes mounting.
   setTimeout(() => {
     try {
       pruneExplorerViews();

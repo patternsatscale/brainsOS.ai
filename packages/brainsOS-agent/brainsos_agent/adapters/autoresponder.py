@@ -7,6 +7,7 @@ import logging
 from brainsos_mail.models import ParsedInboundEmail
 
 from brainsos_agent.context import ContextAssembler
+from brainsos_agent.mail_runs import reply_subject
 from brainsos_agent.models import AgentProfile, OutboundEmail
 from brainsos_agent.runtime import AgentRuntime
 
@@ -38,7 +39,7 @@ class AutoResponderAdapter(AgentRuntime):
             content=email.clean_body,
         )
 
-        clean_subj = email.subject if email.subject.lower().startswith("re:") else f"Re: {email.subject}"
+        clean_subj = reply_subject(email.subject)
         reply_body = (
             f"{self.greeting_prefix}\n\n"
             f"I received your email regarding '{email.subject}'.\n\n"

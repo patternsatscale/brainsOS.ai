@@ -1,3 +1,5 @@
+# Always-on host control/telemetry API daemon; KillMode=process leaves child
+# containers alive across service restarts while restarting the Python server.
 [Unit]
 Description=brainsOS System Management & Telemetry API Daemon
 Documentation=https://brainsos.ai

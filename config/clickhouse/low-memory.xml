@@ -1,0 +1,59 @@
+<clickhouse>
+  <!--
+    brainsOS low-memory ClickHouse profile for the 8 GiB appliance (Langfuse + LiteLLM Lens).
+    Without this, ClickHouse's own diagnostic system-log tables (trace/text/metric/part/...)
+    grow continuously and their background merges keep server RSS pinned at
+    max_server_memory_usage, so every Langfuse UI query fails with MEMORY_LIMIT_EXCEEDED
+    ("Request Timed Out ... scores.getScoreColumns").
+  -->
+
+  <!-- Disable high-churn diagnostic system logs (not needed on a single-node appliance). -->
+  <trace_log remove="1"/>
+  <text_log remove="1"/>
+  <metric_log remove="1"/>
+  <latency_log remove="1"/>
+  <error_log remove="1"/>
+  <asynchronous_metric_log remove="1"/>
+  <query_thread_log remove="1"/>
+  <query_views_log remove="1"/>
+  <query_metric_log remove="1"/>
+  <part_log remove="1"/>
+  <session_log remove="1"/>
+  <processors_profile_log remove="1"/>
+  <opentelemetry_span_log remove="1"/>
+  <asynchronous_insert_log remove="1"/>
+  <backup_log remove="1"/>
+  <s3queue_log remove="1"/>
+  <blob_storage_log remove="1"/>
+  <background_schedule_pool_log remove="1"/>
+
+  <!-- Keep query_log for troubleshooting, but bounded. -->
+  <query_log replace="1">
+    <database>system</database>
+    <table>query_log</table>
+    <engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY DELETE</engine>
+    <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+  </query_log>
+
+  <!-- Small background pools: fewer concurrent merges = lower, steadier RSS. -->
+  <background_pool_size>2</background_pool_size>
+  <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>
+  <background_schedule_pool_size>8</background_schedule_pool_size>
+  <background_common_pool_size>4</background_common_pool_size>
+  <background_move_pool_size>1</background_move_pool_size>
+  <background_fetches_pool_size>1</background_fetches_pool_size>
+  <background_buffer_flush_schedule_pool_size>1</background_buffer_flush_schedule_pool_size>
+  <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+  <background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
+  <max_concurrent_queries>32</max_concurrent_queries>
+
+  <merge_tree>
+    <merge_max_block_size>1024</merge_max_block_size>
+    <max_bytes_to_merge_at_max_space_in_pool>1073741824</max_bytes_to_merge_at_max_space_in_pool>
+    <number_of_free_entries_in_pool_to_lower_max_size_of_merge>0</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+    <!-- Must not exceed background_pool_size * background_merges_mutations_concurrency_ratio (2*2). -->
+    <number_of_free_entries_in_pool_to_execute_mutation>2</number_of_free_entries_in_pool_to_execute_mutation>
+    <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>2</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+  </merge_tree>
+
+</clickhouse>

@@ -1,6 +1,6 @@
 # ==============================================================================
 # brainsOS: Telemetry Plane (Observability & Distributed Tracing Stack)
-# Langfuse v4.38.0 Web/Worker with ClickHouse OLAP, Redis, MinIO & PostgreSQL
+# Langfuse v4.58.0 Web/Worker with ClickHouse OLAP, Redis, MinIO & PostgreSQL
 # ==============================================================================
 
 services:
@@ -191,11 +191,13 @@ services:
           - brainsos-telemetry-langfuse-worker
 
   # ClickHouse OLAP Columnar Store (Shared by Langfuse default DB & isolated Lens DB + KeeperMap)
+  # mem_limit (1792m) gives 256 MiB cgroup headroom above memory-limits.xml's 1.5 GiB server cap
+  # for glibc/OS buffers so the Linux OOM-killer does not terminate ClickHouse under load.
   clickhouse:
     image: clickhouse/clickhouse-server:26.2
     container_name: brainsos-telemetry-clickhouse
     restart: unless-stopped
-    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-1280m}
+    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-1792m}
     user: "101:101"
     environment:
       - CLICKHOUSE_DB=default
@@ -206,6 +208,8 @@ services:
       - ${LANGFUSE_CLICKHOUSE_DATA_DIR:-${BRAINSOS_TELEMETRY_DIR:-${BRAINSOS_DATA_DIR:-../../data}/telemetry}/clickhouse}:/var/lib/clickhouse
       - ../../config/clickhouse/lens-keeper.xml:/etc/clickhouse-server/config.d/lens-keeper.xml:ro
       - ../../config/clickhouse/memory-limits.xml:/etc/clickhouse-server/config.d/memory-limits.xml:ro
+      - ../../config/clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+      - ../../config/clickhouse/low-memory-users.xml:/etc/clickhouse-server/users.d/low-memory-users.xml:ro
     ports:
       - "127.0.0.1:8123:8123"
       - "127.0.0.1:9000:9000"
@@ -224,7 +228,8 @@ services:
       start_period: 60s
 
   # LiteLLM Lens Observability Service (Embedded Gateway UI, OTLP Ingestion & Spend Matching)
-  # Rootless (65532:65532), read-only rootfs, isolated ClickHouse database (`lens`) + KeeperMap
+  # Rootless (65532:65532), read-only rootfs, noexec/nosuid /tmp tmpfs, detached from brainsos-control-net
+  # so telemetry ingestion cannot reach litellm-db, backed by isolated ClickHouse DB (`lens`) + KeeperMap.
   lens:
     build:
       context: ../..

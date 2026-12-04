@@ -16,6 +16,7 @@ Enforces Inviolable Rule 7 (Information Compartmentalization):
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -30,9 +31,13 @@ from brainsos_memory.okf.purity import (
 from brainsos_memory.vector.base import VectorStore
 from brainsos_memory.vector.null import NullVectorStore
 
+logger = logging.getLogger(__name__)
+
 
 def get_memory_dir() -> str:
     """Return configured memory plane root directory."""
+    # Resolution order prioritizes explicit container mounts, then host/fleet overrides,
+    # then BRAINSOS_DATA_DIR (Rule 14 decoupled storage), and finally the container default.
     if "MEMORY_DIR" in os.environ:
         return os.environ["MEMORY_DIR"]
     if "BRAINSOS_MEMORIES_DIR" in os.environ:
@@ -75,8 +80,9 @@ class OKFEngine:
         self.logs_dir = os.path.join(self.root_dir, "logs")
         self.vector_store = vector_store or NullVectorStore()
 
-        # Auto-create standard category directories only when root_dir is an actual memory partition,
-        # never when root_dir is the fleet-level agents container directory.
+        # Auto-create standard category directories only when root_dir is a single tenant's
+        # memory partition, never when root_dir is the fleet-level /data/agents container
+        # directory (where each tenant keeps its own <id>/memories/{knowledge,rules,logs}).
         if os.path.basename(os.path.normpath(self.root_dir)) != "agents":
             for d in (self.knowledge_dir, self.rules_dir, self.logs_dir):
                 os.makedirs(d, exist_ok=True)
@@ -95,7 +101,8 @@ class OKFEngine:
         if not os.path.exists(target_dir):
             return results
 
-        for root, dirs, files in os.walk(target_dir):
+        # followlinks=False prevents symlink loops or escapes outside root_dir.
+        for root, dirs, files in os.walk(target_dir, followlinks=False):
             dirs[:] = [d for d in dirs if d not in FORBIDDEN_DIRECTORIES and not d.startswith(".")]
 
             for fname in sorted(files):
@@ -172,7 +179,6 @@ class OKFEngine:
                 note.tags = tags
             note.active = active
             note.priority = priority
-            serialized = note.serialize()
         else:
             note = OKFNote(
                 rel_path=rel_path,
@@ -183,23 +189,32 @@ class OKFEngine:
                 priority=priority,
                 body=content,
             )
-            serialized = note.serialize()
+        serialized = note.serialize()
 
+        # Crash-safe atomic write: write to a sibling .tmp file first, then swap it
+        # into place with os.replace() (an atomic directory rename on POSIX) so
+        # concurrent readers never observe a half-written Markdown file. Clean up any
+        # stray .tmp file on failure because Rule 1 forbids non-.md artifacts.
         temp_target = target + ".tmp"
-        with open(temp_target, "w", encoding="utf-8") as f:
-            f.write(serialized)
-        os.replace(temp_target, target)
+        try:
+            with open(temp_target, "w", encoding="utf-8") as f:
+                f.write(serialized)
+            os.replace(temp_target, target)
+        except BaseException:
+            if os.path.exists(temp_target):
+                os.unlink(temp_target)
+            raise
 
         try:
             os.chmod(target, 0o664)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Skipping chmod on %s: %s", target, exc)
 
         # Update vector store hook (no-op if NullVectorStore)
         try:
             self.vector_store.upsert_note(note)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Vector store upsert failed for %s: %s", note.rel_path, exc)
 
         return note
 
@@ -239,7 +254,8 @@ class OKFEngine:
                             "snippet": snippet,
                         }
                     )
-            except Exception:
+            except Exception as exc:
+                logger.debug("Skipping unreadable note %s during search: %s", rel_path, exc)
                 continue
 
         return results
@@ -264,12 +280,15 @@ class OKFEngine:
                     note = self.read_note(rel_path)
                     if note.active:
                         rules.append(note)
-                except Exception:
+                except Exception as exc:
+                    logger.debug("Skipping unreadable rule %s: %s", rel_path, exc)
                     continue
 
         if not rules:
             return ""
 
+        # Sort high -> normal -> low and stop at max_chars so critical operator
+        # guardrails always fit inside bounded LLM context windows.
         priority_order = {"high": 0, "normal": 1, "low": 2}
         rules.sort(key=lambda r: priority_order.get(r.priority, 1))
 
@@ -300,7 +319,8 @@ class OKFEngine:
             note = self.read_note("knowledge/working_memory.md")
             body = note.body[:max_chars].strip()
             return f"\n[WORKING MEMORY & SCRATCHPAD - knowledge/working_memory.md]\n{body}\n"
-        except Exception:
+        except Exception as exc:
+            logger.debug("Failed to load working memory note: %s", exc)
             return ""
 
     def validate_purity(self) -> tuple[bool, list[str]]:

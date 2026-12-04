@@ -1,3 +1,4 @@
+# Schedules daily log pruning at ~03:30 UTC (jittered + Persistent=true catches missed boots).
 [Unit]
 Description=Run brainsOS log pruning and journal vacuuming daily
 Documentation=https://brainsos.ai

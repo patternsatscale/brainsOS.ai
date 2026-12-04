@@ -95,51 +95,52 @@ async def verify_warm_http_runner(runner_config) -> bool:
         default_timeout_sec=10,
         max_retries=1,
     )
+    try:
+        is_healthy = await client.check_health()
+        if not is_healthy:
+            log_warn(
+                f"Runner '{runner_config.id}' is not reachable at {local_endpoint}/healthz.\n"
+                f"       To start this runner service: docker compose up -d {runner_config.id.replace('-warm', '')}"
+            )
+            return False
 
-    is_healthy = await client.check_health()
-    if not is_healthy:
-        log_warn(
-            f"Runner '{runner_config.id}' is not reachable at {local_endpoint}/healthz.\n"
-            f"       To start this runner service: docker compose up -d {runner_config.id.replace('-warm', '')}"
+        log_success(f"Runner '{runner_config.id}' /healthz is OK.")
+
+        # Dispatch synthetic verification turn
+        workspace_dir = REPO_ROOT / "data" / "agent_workspaces" / "qa-verifier"
+        workspace_dir.mkdir(parents=True, exist_ok=True)
+
+        test_model = os.getenv("TEST_RUNNER_MODEL", "gemma2:2b")
+
+        request = AgentTurnRequest(
+            run_id=f"verify-{runner_config.id}-{int(time.time())}",
+            agent_id="qa-verifier",
+            model=test_model,
+            system_prompt="You are a system verification test agent. Keep responses brief.",
+            conversation=[
+                ChatMessage(role="user", content="Ping test: respond with OK."),
+            ],
+            workspace_dir=str(workspace_dir),
+            timeout_sec=30,
         )
-        return False
 
-    log_success(f"Runner '{runner_config.id}' /healthz is OK.")
+        log_info(f"Dispatching synthetic turn to '{runner_config.id}'...")
+        response: AgentTurnResponse = await client.execute_turn(request)
 
-    # Dispatch synthetic verification turn
-    workspace_dir = REPO_ROOT / "data" / "agent_workspaces" / "qa-verifier"
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-
-    test_model = os.getenv("TEST_RUNNER_MODEL", "gemma2:2b")
-
-    request = AgentTurnRequest(
-        run_id=f"verify-{runner_config.id}-{int(time.time())}",
-        agent_id="qa-verifier",
-        model=test_model,
-        system_prompt="You are a system verification test agent. Keep responses brief.",
-        conversation=[
-            ChatMessage(role="user", content="Ping test: respond with OK."),
-        ],
-        workspace_dir=str(workspace_dir),
-        timeout_sec=30,
-    )
-
-    log_info(f"Dispatching synthetic turn to '{runner_config.id}'...")
-    response: AgentTurnResponse = await client.execute_turn(request)
-
-    if response.status == "completed":
-        log_success(
-            f"Turn completed cleanly: {response.output_text[:60]!r} "
-            f"(Tokens: prompt={response.metrics.prompt_tokens}, comp={response.metrics.completion_tokens}, "
-            f"duration={response.metrics.duration_ms}ms)"
-        )
-        return True
-    elif response.status == "timed_out":
-        log_warn(f"Turn timed out on '{runner_config.id}': {response.error_message}")
-        return False
-    else:
+        if response.status == "completed":
+            log_success(
+                f"Turn completed cleanly: {response.output_text[:60]!r} "
+                f"(Tokens: prompt={response.metrics.prompt_tokens}, comp={response.metrics.completion_tokens}, "
+                f"duration={response.metrics.duration_ms}ms)"
+            )
+            return True
+        if response.status == "timed_out":
+            log_warn(f"Turn timed out on '{runner_config.id}': {response.error_message}")
+            return False
         log_warn(f"Turn failed on '{runner_config.id}': {response.error_message}")
         return False
+    finally:
+        await client.aclose()
 
 
 async def verify_docker_sandbox(runner_config) -> bool:
@@ -229,9 +230,11 @@ async def main() -> int:
         print()
 
     print(f"{BOLD}======================================================{NC}")
-    print(f"Summary: Verified {len(runners)} configured runner nodes.")
+    print(f"Summary: {passed}/{total_checked} configured runner nodes passed verification.")
     print(f"{BOLD}======================================================{NC}\n")
-    return 0
+    # Fail closed: every configured runner must pass; returning 0 unconditionally
+    # would mask unreachable warm runners or broken sandbox isolation checks.
+    return 0 if (total_checked > 0 and passed == total_checked) else 1
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { ThinSpine } from './components/ThinSpine';
 import { SubsystemsDrawer } from './components/SubsystemsDrawer';
 import { ViewportFrame } from './components/ViewportFrame';
@@ -7,7 +7,7 @@ import { SystemManager } from './components/SystemManager';
 import { SUBSYSTEMS } from './data/subsystems';
 import { useHotkeys } from './hooks/useHotkeys';
 import { CheckCircle2, RefreshCw } from 'lucide-react';
-import { AuthenticatedUser, DEFAULT_USER } from './types/user';
+import { AuthenticatedUser, DEFAULT_USER, fetchAuthenticatedUser } from './types/user';
 
 const LEGACY_KEY_MAP: Record<string, string> = {
   comms: 'mail',
@@ -18,6 +18,12 @@ const LEGACY_KEY_MAP: Record<string, string> = {
   console: 'editor',
 };
 
+/**
+ * Resolve which subsystem tab should be active on initial load.
+ *
+ * Priority: URL hash (`#system`, including legacy `#comms` aliases) takes precedence over
+ * path prefixes (`/system`, `/editor`, `/mail`, ...), defaulting to `mail`.
+ */
 const getInitialKey = (): string => {
   if (typeof window === 'undefined') return 'mail';
   const path = window.location.pathname.replace(/\/$/, '');
@@ -46,6 +52,7 @@ export function App() {
   const [user, setUser] = useState<AuthenticatedUser>(DEFAULT_USER);
   const [customUrls, setCustomUrls] = useState<Record<string, string>>({});
   const [hasUpdateAvailable, setHasUpdateAvailable] = useState<boolean>(false);
+  const toastTimerRef = useRef<number | null>(null);
 
   // Live mode is enabled by default across all hosts (localhost, LAN IPs, custom domains)
   // Mock mode is only active when explicitly requested via ?mock=true
@@ -66,10 +73,14 @@ export function App() {
       document.documentElement.classList.add('dark');
       document.documentElement.setAttribute('data-theme', 'dark');
       document.documentElement.style.colorScheme = 'dark';
-    } catch {}
+    } catch (err: unknown) {
+      console.debug('[App] Failed persisting dark theme preference:', err);
+    }
   }, []);
 
-  // Gate the entire Portal on First-Boot Setup Wizard completion (#333)
+  // Gate the entire Portal on First-Boot Setup Wizard completion (#333).
+  // Polls up to 30 × 1s during cold boot so the Portal waits gracefully while the host
+  // System API daemon finishes starting up before deciding whether to show the wizard.
   useEffect(() => {
     if (isDevWizardPreview) {
       setWizardGate('required');
@@ -128,9 +139,9 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [isMockMode]);
+  }, [isDevWizardPreview, isMockMode]);
 
-  // Keep OS update badge synchronized with System API & SystemManager updates
+  // Keep OS update badge synchronized with System API & SystemManager updates via custom DOM event bridge
   useEffect(() => {
     if (isMockMode) return;
     fetch('/api/v1/system/status', { credentials: 'include' })
@@ -160,47 +171,28 @@ export function App() {
   // Fetch real authenticated user identity from Authentik API (with System API fallback) once wizard is completed
   useEffect(() => {
     if (wizardGate !== 'completed') return;
-    const applyUserPayload = (raw: any) => {
-      const u = raw?.user && typeof raw.user === 'object' ? raw.user : raw;
-      if (u && typeof u.username === 'string' && u.username.trim()) {
-        const uname = u.username.trim();
-        setUser({
-          username: uname,
-          name: u.name || (uname.toLowerCase() === 'admin' ? 'Appliance Administrator' : uname),
-          email: u.email || `${uname}@brainsos.ai`,
-          isSuperuser: u.is_superuser !== undefined ? Boolean(u.is_superuser) : true,
-          lastLogin: u.last_login
-            ? new Date(u.last_login).toLocaleString(undefined, {
-                month: 'short',
-                day: 'numeric',
-                hour: '2-digit',
-                minute: '2-digit',
-              })
-            : 'Active SSO Session',
-          avatarUrl: u.avatar || undefined,
-        });
-        return true;
-      }
-      return false;
-    };
-
-    fetch('/api/v3/core/users/me/', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (applyUserPayload(data)) return null;
-        return fetch('/api/v1/system/me', { credentials: 'include' }).then((r) => (r.ok ? r.json() : null));
-      })
-      .then((fallbackData) => {
-        if (fallbackData) applyUserPayload(fallbackData);
-      })
-      .catch(() => {
-        // Fallback gracefully on local preview or connection error
-      });
+    const controller = new AbortController();
+    fetchAuthenticatedUser(controller.signal).then((fetched) => {
+      if (fetched) setUser(fetched);
+    });
+    return () => controller.abort();
   }, [wizardGate]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToastMessage((current) => (current === msg ? null : current));
     }, 2200);
   }, []);
@@ -213,7 +205,11 @@ export function App() {
         if (p === '/' || p === '' || p === '/index.html') {
           window.history.replaceState(null, '', `#${key}`);
         }
-      } catch {}
+      } catch (err: unknown) {
+        console.debug('[App] Failed updating URL hash:', err);
+      }
+      // Clear any transient per-tab URL override (e.g. Profile Settings inside `auth`)
+      // when explicitly re-selecting a subsystem so the canonical entry URL loads.
       setCustomUrls((prev) => {
         if (!prev[key]) return prev;
         const next = { ...prev };
@@ -237,7 +233,9 @@ export function App() {
       if (p === '/' || p === '' || p === '/index.html') {
         window.history.replaceState(null, '', '#auth');
       }
-    } catch {}
+    } catch (err: unknown) {
+      console.debug('[App] Failed updating URL hash for settings:', err);
+    }
     showToast('Opened Profile Settings');
   }, [showToast]);
 

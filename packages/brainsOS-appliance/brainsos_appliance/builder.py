@@ -53,7 +53,8 @@ def validate_packer_templates(packer_dir: Optional[Path] = None) -> Tuple[bool, 
         return False, f"Packer template directory not found: {target_dir}"
 
     try:
-        subprocess.run(
+        # Capture `packer init` output instead of dropping it so missing-plugin errors stay diagnosable.
+        init_proc = subprocess.run(
             [packer_bin, "init", str(target_dir)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -69,9 +70,16 @@ def validate_packer_templates(packer_dir: Optional[Path] = None) -> Tuple[bool, 
                 text=True,
                 check=False,
             )
-        output = proc.stdout.strip() or proc.stderr.strip()
+        output_parts = [part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()]
+        if init_proc.returncode != 0:
+            init_diag = (init_proc.stderr or init_proc.stdout or "").strip()
+            init_msg = f"packer init exited {init_proc.returncode}" + (
+                f": {init_diag}" if init_diag else ""
+            )
+            output_parts.insert(0, init_msg)
+        output = "\n".join(output_parts)
         return (proc.returncode == 0, output)
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Failed to execute packer validate: {exc}"
 
 
@@ -106,7 +114,13 @@ def build_ami_command(
     from_ami: Optional[str] = None,
     incremental: bool = False,
 ) -> List[str]:
-    """Compose the build-ami.sh invocation for the requested options."""
+    """Compose the build-ami.sh invocation for the requested options.
+
+    Full builds bake from Ubuntu Noble arm64; ``--incremental`` / ``--from-ami`` layer a
+    delta on top of a prior brainsOS AMI; ``--promote`` publishes an already-rehearsed
+    private AMI, whereas ``--publish-community`` skips private rehearsal and publishes
+    directly at build time.
+    """
     cmd = [str(get_build_script()), "--region", region]
     if promote:
         cmd += ["--promote", promote]
@@ -141,9 +155,8 @@ def build_ami(
 ) -> Tuple[bool, str, List[str]]:
     """Build (or promote) the AMI by delegating to scripts/control/build-ami.sh.
 
-    The shell wrapper is the single implementation: it stages a clean artifact
-    from a git ref, runs the fail-closed secret scan and performs AWS
-    pre-flights. Output streams directly to the terminal.
+    Delegating to the single shell wrapper keeps git-archive artifact staging,
+    fail-closed secret scanning, and AWS pre-flight checks in one audited path.
     """
     script = get_build_script()
     if not script.is_file():
@@ -163,7 +176,7 @@ def build_ami(
     )
     try:
         proc = subprocess.run(cmd, check=False)
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return False, f"build-ami.sh execution failed: {exc}", cmd
     if proc.returncode == 0:
         return True, "build-ami.sh completed successfully.", cmd

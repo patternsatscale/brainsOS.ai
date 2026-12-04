@@ -54,6 +54,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --ticket)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--ticket requires an issue/PR number."; exit 1; }
       SPECIFIC_TICKET="$2"
       shift 2
       ;;
@@ -111,11 +112,14 @@ fi
 # ==============================================================================
 # 2. Audit Core Codebase & Configuration
 # ==============================================================================
-log_info "Auditing core packages, config, scripts, and root architecture specs..."
+log_info "Auditing core packages, config, infra, docker, CI, scripts, and root specs..."
 CORE_TARGETS=(
   "${REPO_ROOT}/packages"
   "${REPO_ROOT}/config"
   "${REPO_ROOT}/scripts"
+  "${REPO_ROOT}/infra"
+  "${REPO_ROOT}/docker"
+  "${REPO_ROOT}/.github"
   "${REPO_ROOT}/PLANNING.md"
   "${REPO_ROOT}/README.md"
 )
@@ -137,17 +141,23 @@ done
 # 3. Audit GitHub Issues & Pull Requests
 # ==============================================================================
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  AUDIT_ALL_ISSUES="${AUDIT_ALL_ISSUES}" \
-  SPECIFIC_TICKET="${SPECIFIC_TICKET}" \
-  AUTO_SCRUB="${AUTO_SCRUB}" \
-  python3 - <<'EOF'
+  if AUDIT_ALL_ISSUES="${AUDIT_ALL_ISSUES}" \
+       SPECIFIC_TICKET="${SPECIFIC_TICKET}" \
+       AUTO_SCRUB="${AUTO_SCRUB}" \
+       python3 - <<'EOF'
 import json
 import os
 import re
 import subprocess
 import sys
 
-repo = "patternsatscale/brainsOS.ai"
+def detect_repo():
+    res = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"], capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return os.environ.get("GITHUB_REPOSITORY", "patternsatscale/brainsOS.ai")
+
+repo = detect_repo()
 audit_all = os.environ.get("AUDIT_ALL_ISSUES", "false").lower() == "true"
 specific_ticket = os.environ.get("SPECIFIC_TICKET", "")
 auto_scrub = os.environ.get("AUTO_SCRUB", "false").lower() == "true"
@@ -185,13 +195,13 @@ tickets_to_check = list(dict.fromkeys(tickets_to_check))
 violations = 0
 
 for kind, num in tickets_to_check:
-    # Try viewing as issue first, then pr
-    view_cmd = ["gh", "issue", "view", str(num), "--json", "number,title,body"]
+    # Try viewing as issue first, then pr (pinned to target repo)
+    view_cmd = ["gh", "issue", "view", str(num), "--repo", repo, "--json", "number,title,body"]
     res = subprocess.run(view_cmd, capture_output=True, text=True)
     if res.returncode == 0:
         kind = "issue"
     else:
-        view_cmd = ["gh", "pr", "view", str(num), "--json", "number,title,body"]
+        view_cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json", "number,title,body"]
         res = subprocess.run(view_cmd, capture_output=True, text=True)
         if res.returncode == 0:
             kind = "pr"
@@ -215,9 +225,7 @@ for kind, num in tickets_to_check:
         log_error(f"Prohibited private fleet reference detected in {kind.upper()} #{num}: '{title}'")
         if auto_scrub:
             log_info(f"Auto-scrubbing {kind.upper()} #{num}...")
-            new_body = body
-            # Scrub specific user paths first
-            new_body = new_body.replace("/Users/pats/Development/project_mJ", "<path/to/data_dir>")
+            new_body = re.sub(r"/Users/[^/]+/Development/project_mJ", "<path/to/data_dir>", body)
             new_body = new_body.replace("Development/project_mJ", "Development/$BRAINSOS_DATA_DIR")
             for term in prohibited:
                 new_body = new_body.replace(f"patternsatscale/{term}", "patternsatscale/private-fleet")
@@ -228,7 +236,7 @@ for kind, num in tickets_to_check:
             for term in prohibited:
                 new_title = new_title.replace(term, "$BRAINSOS_DATA_DIR")
 
-            edit_cmd = ["gh", kind, "edit", str(num), "--body", new_body]
+            edit_cmd = ["gh", kind, "edit", str(num), "--repo", repo, "--body", new_body]
             if new_title != title:
                 edit_cmd.extend(["--title", new_title])
             edit_res = subprocess.run(edit_cmd, capture_output=True, text=True)
@@ -241,7 +249,11 @@ for kind, num in tickets_to_check:
 if violations > 0:
     sys.exit(violations)
 EOF
-  GH_EXIT=$?
+  then
+    GH_EXIT=0
+  else
+    GH_EXIT=$?
+  fi
   ERRORS_FOUND=$((ERRORS_FOUND + GH_EXIT))
 else
   log_warn "GitHub CLI ('gh') not available or not logged in; skipping remote issue/PR audit."

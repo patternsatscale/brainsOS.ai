@@ -1,3 +1,13 @@
+"""brainsOS patch bind-mounted over upstream LiteLLM (`compose.control.yml`).
+
+Why this exists:
+  1. Honors `BRAINSOS_TELEMETRY_BACKEND` and `LANGFUSE_ENABLED` dynamically without
+     mutating process-wide environment variables.
+  2. When Hermes sets `"no-log": true` (to prevent duplicate Langfuse root traces),
+     `_ProxyDBLogger` and `LensExporter` continue recording spend and Lens traces.
+  3. Extends daily activity date ranges so queries include the current UTC day bucket.
+"""
+
 import base64
 import json
 import os

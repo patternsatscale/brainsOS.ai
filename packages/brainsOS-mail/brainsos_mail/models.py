@@ -22,6 +22,8 @@ class ParsedInboundEmail(BaseModel):
     sender: str
     recipient: str
     subject: str
+    # clean_body: signature-trimmed plain text (keeps reply chain by default);
+    # body: raw plain text; html_body: raw HTML part if any; raw_mime: original RFC 5322 bytes.
     clean_body: str
     body: str = ""
     html_body: str | None = None

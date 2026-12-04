@@ -24,28 +24,34 @@
 # sender a failure email). Stop the queue worker first if that matters.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 cd "${REPO_ROOT}"
 
 CHECK_ONLY=false
 for arg in "$@"; do
   case "${arg}" in
     --check) CHECK_ONLY=true ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) log_error "Unknown argument: ${arg}"; exit 2 ;;
   esac
 done
@@ -84,6 +90,7 @@ fi
 # --- 1. max_concurrent_runs guard (comment-preserving where possible) ---------
 GUARD_MODE="apply"
 ${CHECK_ONLY} && GUARD_MODE="check"
+# Single-quoted 'PY' prevents Bash from expanding $ variables inside Python.
 GUARD_RESULT="$("${PYTHON_BIN}" - "${LIVE_CONFIG}" "${GUARD_MODE}" <<'PY'
 import re
 import sys
@@ -91,7 +98,8 @@ import sys
 import yaml
 
 path, mode = sys.argv[1], sys.argv[2]
-text = open(path, encoding="utf-8").read()
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
 cfg = yaml.safe_load(text) or {}
 gateway = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else None
 api = gateway.get("api_server") if gateway and isinstance(gateway.get("api_server"), dict) else None
@@ -118,7 +126,8 @@ else:
     cfg.setdefault("gateway", {}).setdefault("api_server", {})["max_concurrent_runs"] = 1
     text = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
 
-open(path, "w", encoding="utf-8").write(text)
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text)
 check = (yaml.safe_load(text) or {}).get("gateway", {}).get("api_server", {}).get("max_concurrent_runs")
 print("applied" if check == 1 else f"failed:{check}")
 PY
@@ -140,7 +149,8 @@ import sys
 import yaml
 
 path, mode = sys.argv[1], sys.argv[2]
-text = open(path, encoding="utf-8").read()
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
 cfg = yaml.safe_load(text) or {}
 
 
@@ -212,7 +222,8 @@ for req_plugin in ("observability/langfuse", "model-providers/brainsos-litellm-s
 plugins_cfg["enabled"] = enabled_plugins
 
 text = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
-open(path, "w", encoding="utf-8").write(text)
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text)
 left = drift(yaml.safe_load(text) or {})
 print("applied" if not left else "failed:" + ",".join(left))
 PY

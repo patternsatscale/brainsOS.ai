@@ -7,31 +7,23 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 fi
 
 cd "${REPO_ROOT}"
@@ -50,8 +42,11 @@ LITELLM_PORT="${LITELLM_PORT:-4000}"
 LITELLM_URL="http://127.0.0.1:${LITELLM_PORT}"
 LANGFUSE_PUBLIC_KEY="${LANGFUSE_PUBLIC_KEY:-}"
 LANGFUSE_SECRET_KEY="${LANGFUSE_SECRET_KEY:-}"
-HERMES_BAWTFORD_LITELLM_KEY="${HERMES_BAWTFORD_LITELLM_KEY:-sk-brainsos-bawtford-key}"
 TEST_AGENT="${TEST_AGENT:-terrastella}"
+if [[ ! "${TEST_AGENT}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  log_error "Invalid TEST_AGENT identifier: '${TEST_AGENT}'"
+  exit 1
+fi
 TEST_AGENT_KEY="${OPERATOR_LITELLM_KEY:-${LITELLM_MASTER_KEY:-}}"
 
 PASSED=0
@@ -126,26 +121,30 @@ log_info "Using inference model target: ${TARGET_MODEL}"
 TEST_ID="test-telemetry-$(date +%s)"
 TEST_SESSION_ID="brainsos-${TEST_AGENT}-${TEST_ID}"
 
-TEST_PAYLOAD=$(cat <<EOF
-{
-  "model": "${TARGET_MODEL}",
-  "messages": [
-    {
-      "role": "user",
-      "content": "Verify agent telemetry pipeline health. Run ID: ${TEST_ID}"
-    }
-  ],
-  "user": "${TEST_AGENT}",
-  "metadata": {
-    "session_id": "${TEST_SESSION_ID}",
-    "agent_id": "${TEST_AGENT}",
-    "project": "brainsos",
-    "plane": "agent",
-    "test_id": "${TEST_ID}",
-    "environment": "verification",
-    "tags": ["${TEST_AGENT}", "brainsos", "verification"]
-  }
-}
+TEST_PAYLOAD=$(python3 - "${TARGET_MODEL}" "${TEST_ID}" "${TEST_AGENT}" "${TEST_SESSION_ID}" << 'EOF'
+import json
+import sys
+
+target_model, test_id, test_agent, test_session_id = sys.argv[1:5]
+print(json.dumps({
+    "model": target_model,
+    "messages": [
+        {
+            "role": "user",
+            "content": f"Verify agent telemetry pipeline health. Run ID: {test_id}",
+        }
+    ],
+    "user": test_agent,
+    "metadata": {
+        "session_id": test_session_id,
+        "agent_id": test_agent,
+        "project": "brainsos",
+        "plane": "agent",
+        "test_id": test_id,
+        "environment": "verification",
+        "tags": [test_agent, "brainsos", "verification"],
+    },
+}))
 EOF
 )
 
@@ -155,8 +154,8 @@ COMPLETION_RESP=$(curl -s -w "\n%{http_code}" -X POST "${LITELLM_URL}/v1/chat/co
   -H "x-litellm-session-id: ${TEST_SESSION_ID}" \
   -d "${TEST_PAYLOAD}" 2>/dev/null || true)
 
-HTTP_CODE=$(echo "${COMPLETION_RESP}" | tail -n1)
-BODY=$(echo "${COMPLETION_RESP}" | sed '$d')
+HTTP_CODE=$(printf '%s\n' "${COMPLETION_RESP}" | tail -n1)
+BODY=$(printf '%s\n' "${COMPLETION_RESP}" | sed '$d')
 
 if [ "${HTTP_CODE}" = "200" ]; then
   pass_check "LiteLLM processed completion request successfully (HTTP 200)."
@@ -169,18 +168,18 @@ fi
 # ------------------------------------------------------------------------------
 log_info "Step 3: Querying Langfuse REST API for ingested session and trace records..."
 
-AUTH_HEADER="Basic $(echo -n "${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}" | base64 | tr -d '\r\n')"
-OBS_FOUND=false
-SESSION_FOUND=false
+AUTH_HEADER="Basic $(printf '%s' "${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}" | base64 | tr -d '\r\n')"
 USER_MATCHED=false
 
-# Allow up to 25 seconds for the asynchronous Langfuse worker to process and flush queue
+# Allow up to 25 seconds for the asynchronous Langfuse worker to process and flush queue.
+# Use mktemp (ending in XXXXXX for macOS BSD/GNU portability) to prevent predictable
+# /tmp path races (`TMP_OBS`/`TMP_SESSIONS` cleaned up on EXIT).
 log_info "Awaiting asynchronous trace & session ingestion in Langfuse v4..."
-TMP_OBS="/tmp/brainsos_lf_obs_$$.json"
-TMP_SESSIONS="/tmp/brainsos_lf_sessions_$$.json"
+TMP_OBS="$(mktemp "${TMPDIR:-/tmp}/brainsos_lf_obs.XXXXXX")"
+TMP_SESSIONS="$(mktemp "${TMPDIR:-/tmp}/brainsos_lf_sessions.XXXXXX")"
 trap 'rm -f "${TMP_OBS}" "${TMP_SESSIONS}"' EXIT
 
-for i in {1..25}; do
+for _ in {1..25}; do
   curl -s -X GET "http://localhost:${LANGFUSE_PORT}/api/public/v2/observations?limit=25" \
     -H "Authorization: ${AUTH_HEADER}" \
     -H "Content-Type: application/json" > "${TMP_OBS}" 2>/dev/null || true
@@ -200,11 +199,11 @@ import sys
 
 tmp_obs, test_agent, test_session_id, ch_count = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 try:
-    with open(tmp_obs, "r") as f:
+    with open(tmp_obs, "r", encoding="utf-8") as f:
         data_o = json.load(f)
     obs = data_o.get("data", [])
     o_matches = [o for o in obs if o.get("userId") == test_agent or o.get("sessionId") == test_session_id]
-except Exception:
+except (OSError, json.JSONDecodeError, ValueError):
     o_matches = []
 
 print(len(o_matches) + int(ch_count))
@@ -212,7 +211,6 @@ EOF
   )
 
   if [ "${MATCH_COUNT}" -gt 0 ]; then
-    OBS_FOUND=true
     USER_MATCHED=true
     break
   fi

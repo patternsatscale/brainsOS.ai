@@ -15,7 +15,7 @@ body {
   padding: 0;
 }
 
-/* Frosted glass HUD styling */
+/* Frosted glass HUD styling: transform + opacity + visibility keep drawer slides GPU-composited. */
 .frosted-drawer {
   background: rgba(11, 14, 20, 0.95);
   backdrop-filter: blur(28px);

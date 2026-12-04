@@ -16,37 +16,45 @@
 
 set -euo pipefail
 
-# Visual styling
-BOLD="\033[1m"
-GREEN="\033[0;32m"
-BLUE="\033[0;34m"
-YELLOW="\033[1;33m"
-RED="\033[0;31m"
-CYAN="\033[0;36m"
-MAGENTA="\033[0;35m"
-DIM="\033[2m"
-NC="\033[0m"
-
-log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
+# Visual styling & logging (sourced from scripts/lib/common.sh with standalone inline fallback)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-}"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-fi
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${_COMMON_LIB}"
+  DIM="\033[2m"
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(brainsos_resolve_repo_root "${SCRIPT_DIR}")}"
+else
+  # Inline fallback keeps single-file test copies runnable without scripts/lib/.
+  BOLD="\033[1m"
+  GREEN="\033[0;32m"
+  BLUE="\033[0;34m"
+  YELLOW="\033[1;33m"
+  RED="\033[0;31m"
+  CYAN="\033[0;36m"
+  DIM="\033[2m"
+  NC="\033[0m"
+
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-}"
+  if [ -z "${REPO_ROOT}" ]; then
+    REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+  fi
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
@@ -105,7 +113,7 @@ show_help() {
   echo "  --target-version <tag> Alias for --version"
   echo "  --reset-version       Remove .env version override for --service and restore pinned default"
   echo "  --reset               Alias for --reset-version"
-  echo "  --health-timeout <s>  Timeout in seconds for post-update health verification (default: 90)"
+  echo "  --health-timeout <s>  Timeout in seconds for post-update health verification (default: 120)"
   echo "  -y, --unattended      Non-interactive mode (bypass confirmation prompts)"
   echo "  --no-backup           Skip pre-flight data snapshot"
   echo "  --dry-run             Simulate update actions without altering disk or containers"
@@ -149,22 +157,23 @@ while [[ $# -gt 0 ]]; do
     --full)
       FULL_UPDATE=true
       CONTAINERS_ONLY=false
+      SOURCE_ONLY=false
       shift
       ;;
     --branch)
-      TARGET_BRANCH="$2"
+      TARGET_BRANCH="${2:?--branch requires a branch name}"
       FULL_UPDATE=true
       CONTAINERS_ONLY=false
       shift 2
       ;;
     --service)
-      TARGET_SERVICE="$2"
+      TARGET_SERVICE="${2:?--service requires a service name}"
       CONTAINERS_ONLY=true
       FULL_UPDATE=false
       shift 2
       ;;
     --version|--target-version)
-      TARGET_VERSION="$2"
+      TARGET_VERSION="${2:?$1 requires a version tag}"
       shift 2
       ;;
     --reset-version|--reset)
@@ -172,7 +181,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --health-timeout)
-      HEALTH_TIMEOUT="$2"
+      HEALTH_TIMEOUT="${2:?--health-timeout requires a number of seconds}"
       shift 2
       ;;
     -y|--unattended|--yes)
@@ -198,6 +207,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if ! [[ "${HEALTH_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+  log_error "Invalid --health-timeout '${HEALTH_TIMEOUT}': must be a positive integer."
+  exit 1
+fi
 
 if [ -n "${TARGET_BRANCH}" ]; then
   if [[ "${TARGET_BRANCH}" == -* ]] || [[ "${TARGET_BRANCH}" == /* ]] || [[ "${TARGET_BRANCH}" == */ ]] || [[ "${TARGET_BRANCH}" == *".."* ]] || [[ "${TARGET_BRANCH}" == *"//"* ]] || [[ "${TARGET_BRANCH}" == *.lock ]] || ! [[ "${TARGET_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
@@ -597,12 +611,10 @@ print(json.dumps(status_data, indent=2))
 EOF
 }
 
-# If JSON output requested, print and exit or proceed
+# If JSON output requested, print status payload and exit cleanly (even if --check was omitted)
 if [ "${JSON_OUTPUT}" = true ]; then
-  if [ "${CHECK_ONLY}" = true ]; then
-    query_status
-    exit 0
-  fi
+  query_status
+  exit 0
 fi
 
 # ------------------------------------------------------------------------------
@@ -735,7 +747,7 @@ if [ "${DRY_RUN}" = true ]; then
   log_warn "DRY-RUN mode enabled: No files or containers will be modified."
 fi
 
-# C5: Clean auto-generated runtime files and handle dirty git working tree
+# C5: Clean auto-generated runtime files and fail fast on dirty working trees before snapshotting
 if [ "${FULL_UPDATE}" = true ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if [ "${DRY_RUN}" = false ]; then
     # Always restore auto-generated Caddy TLS policy snippet modified by reload-env.sh
@@ -745,13 +757,16 @@ if [ "${FULL_UPDATE}" = true ] && git rev-parse --is-inside-work-tree >/dev/null
 
   DIRTY_CHECK="$(git status --porcelain --untracked-files=no)"
   if [ -n "${DIRTY_CHECK}" ]; then
-    if [ -n "${TARGET_BRANCH}" ] || [ "${BRAINSOS_APPLIANCE:-false}" = "true" ]; then
+    if [ -n "${TARGET_BRANCH}" ] || [ "${SOURCE_ONLY}" = "true" ] || [ "${BRAINSOS_APPLIANCE:-false}" = "true" ] || [ -f "${REPO_ROOT}/.brainsos-initialized" ]; then
       if [ "${DRY_RUN}" = false ]; then
         log_warn "Working tree has local modifications on appliance; resetting before branch sync..."
         git reset --hard HEAD >/dev/null 2>&1 || true
       fi
     elif [ "${UNATTENDED}" = true ]; then
       log_error "Working tree has uncommitted modifications. Refusing to run unattended update on a dirty repository (Audit #18)."
+      exit 1
+    elif [ "${DRY_RUN}" = false ]; then
+      log_error "Tracked files have local modifications. Commit or revert them before updating."
       exit 1
     fi
   fi
@@ -807,20 +822,10 @@ fi
 PRE_UPDATE_BACKUP=""
 PRE_UPDATE_GIT_REF=""
 CONTAINERS_CHANGED=false
+# Initialize COMPOSE_TARGETS before registering rollback_handler so early exits never trip `set -u`.
+COMPOSE_TARGETS=()
 PRE_UPDATE_ENV_BACKUP="$(mktemp "${TMPDIR:-/tmp}/brainsos_env_pre_update_XXXXXX")"
 cp "${REPO_ROOT}/.env" "${PRE_UPDATE_ENV_BACKUP}"
-
-# Record current image IDs/digests per container
-PRE_UPDATE_IMAGES="$(python3 -c "
-import subprocess, json
-try:
-    raw = subprocess.check_output(['docker', 'compose', 'ps', '--format', 'json'], text=True)
-    containers = [json.loads(line) for line in raw.strip().splitlines() if line.strip()]
-    res = {c.get('Service', c.get('Name')): c.get('Image', '') for c in containers}
-    print(json.dumps(res))
-except Exception:
-    print('{}')
-" 2>/dev/null || echo "{}")"
 
 if [ "${DRY_RUN}" = false ] && [ "${NO_BACKUP}" = false ] && [ "${SOURCE_ONLY}" = false ]; then
   log_info "Creating pre-flight data snapshot for safe automated rollback (Audit #15)..."
@@ -887,7 +892,7 @@ rollback_handler() {
     if [ "${CONTAINERS_CHANGED}" = true ]; then
       if [ "${#COMPOSE_TARGETS[@]}" -gt 0 ]; then
         log_info "Re-aligning targeted container(s): ${COMPOSE_TARGETS[*]}..."
-        docker compose up -d --no-deps "${COMPOSE_TARGETS[@]}" || true
+        docker compose up -d --no-deps ${COMPOSE_TARGETS[@]+"${COMPOSE_TARGETS[@]}"} || true
       else
         log_info "Re-aligning container stack (docker compose up -d)..."
         docker compose up -d || true
@@ -913,24 +918,9 @@ if [ "${FULL_UPDATE}" = true ] && git rev-parse --is-inside-work-tree >/dev/null
   EFFECTIVE_BRANCH="${TARGET_BRANCH:-${CURRENT_BRANCH}}"
   PRE_PULL_HEAD="$(git rev-parse HEAD)"
 
-  if [[ -n "${TARGET_BRANCH}" ]] && { [[ "${TARGET_BRANCH}" == -* ]] || [[ "${TARGET_BRANCH}" == *".."* ]] || ! [[ "${TARGET_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]]; }; then
-    log_error "Invalid branch name: '${TARGET_BRANCH}'"
-    exit 1
-  fi
-  
   if [ "${DRY_RUN}" = true ]; then
     log_info "[DRY-RUN] Would fetch and sync branch origin/${EFFECTIVE_BRANCH}"
   else
-    git update-index --no-assume-unchanged config/caddy/tls_policy.caddy 2>/dev/null || true
-    git checkout -- config/caddy/tls_policy.caddy 2>/dev/null || true
-    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-      if [ -n "${TARGET_BRANCH}" ] || [ "${SOURCE_ONLY}" = "true" ] || [ "${BRAINSOS_APPLIANCE:-false}" = "true" ] || [ -f "${REPO_ROOT}/.brainsos-initialized" ]; then
-        git reset --hard HEAD >/dev/null 2>&1 || true
-      else
-        log_error "Tracked files have local modifications. Commit or revert them before updating."
-        exit 1
-      fi
-    fi
 
     git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null || true
     if [ -f "${REPO_ROOT}/.git/shallow" ]; then
@@ -1096,42 +1086,32 @@ if [ -n "${TARGET_SERVICE}" ]; then
   fi
 else
   # Full or containers-only update: resolve latest upstream tags for LiteLLM, Langfuse & Code-Server
-  LATEST_LITELLM="$(resolve_latest_github_release "berriai/litellm")"
-  if [ -n "${LATEST_LITELLM}" ]; then
-    LITELLM_TAG_VAL="${LATEST_LITELLM}"
-    [[ "${LITELLM_TAG_VAL}" =~ ^[0-9] ]] && LITELLM_TAG_VAL="v${LITELLM_TAG_VAL}"
+  sync_service_version_env() {
+    local repo="$1"
+    local env_var="$2"
+    local current_val="$3"
+    local prefix_v="$4"
+    local latest_ver tag_val
+    latest_ver="$(resolve_latest_github_release "${repo}")"
+    [ -z "${latest_ver}" ] && return 0
+    if [ "${prefix_v}" = "true" ]; then
+      tag_val="${latest_ver}"
+      [[ "${tag_val}" =~ ^[0-9] ]] && tag_val="v${tag_val}"
+    else
+      tag_val="${latest_ver#v}"
+    fi
     if [ "${DRY_RUN}" = true ]; then
-      log_info "[DRY-RUN] Would set LITELLM_IMAGE_TAG=${LITELLM_TAG_VAL} in .env"
-    elif [ "${LITELLM_IMAGE_TAG:-v1.105.0}" != "${LITELLM_TAG_VAL}" ]; then
-      log_info "Updating LITELLM_IMAGE_TAG=${LITELLM_TAG_VAL} in .env..."
-      "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "LITELLM_IMAGE_TAG=${LITELLM_TAG_VAL}"
+      log_info "[DRY-RUN] Would set ${env_var}=${tag_val} in .env"
+    elif [ "${current_val}" != "${tag_val}" ]; then
+      log_info "Updating ${env_var}=${tag_val} in .env..."
+      "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "${env_var}=${tag_val}"
       set -a; . "${REPO_ROOT}/.env"; set +a
     fi
-  fi
+  }
 
-  LATEST_LANGFUSE="$(resolve_latest_github_release "langfuse/langfuse")"
-  if [ -n "${LATEST_LANGFUSE}" ]; then
-    LANGFUSE_TAG_VAL="${LATEST_LANGFUSE#v}"
-    if [ "${DRY_RUN}" = true ]; then
-      log_info "[DRY-RUN] Would set LANGFUSE_IMAGE_TAG=${LANGFUSE_TAG_VAL} in .env"
-    elif [ "${LANGFUSE_IMAGE_TAG:-4.58.0}" != "${LANGFUSE_TAG_VAL}" ]; then
-      log_info "Updating LANGFUSE_IMAGE_TAG=${LANGFUSE_TAG_VAL} in .env..."
-      "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "LANGFUSE_IMAGE_TAG=${LANGFUSE_TAG_VAL}"
-      set -a; . "${REPO_ROOT}/.env"; set +a
-    fi
-  fi
-
-  LATEST_CODE_SERVER="$(resolve_latest_github_release "coder/code-server")"
-  if [ -n "${LATEST_CODE_SERVER}" ]; then
-    CODE_SERVER_TAG_VAL="${LATEST_CODE_SERVER#v}"
-    if [ "${DRY_RUN}" = true ]; then
-      log_info "[DRY-RUN] Would set CODE_SERVER_IMAGE_TAG=${CODE_SERVER_TAG_VAL} in .env"
-    elif [ "${CODE_SERVER_IMAGE_TAG:-}" != "${CODE_SERVER_TAG_VAL}" ]; then
-      log_info "Updating CODE_SERVER_IMAGE_TAG=${CODE_SERVER_TAG_VAL} in .env..."
-      "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "CODE_SERVER_IMAGE_TAG=${CODE_SERVER_TAG_VAL}"
-      set -a; . "${REPO_ROOT}/.env"; set +a
-    fi
-  fi
+  sync_service_version_env "berriai/litellm" "LITELLM_IMAGE_TAG" "${LITELLM_IMAGE_TAG:-v1.105.0}" "true"
+  sync_service_version_env "langfuse/langfuse" "LANGFUSE_IMAGE_TAG" "${LANGFUSE_IMAGE_TAG:-4.58.0}" "false"
+  sync_service_version_env "coder/code-server" "CODE_SERVER_IMAGE_TAG" "${CODE_SERVER_IMAGE_TAG:-}" "false"
 fi
 
 if [ "${DRY_RUN}" = true ]; then
@@ -1191,8 +1171,9 @@ if [ "${DRY_RUN}" = true ]; then
 elif [ "${SOURCE_ONLY}" = true ]; then
   CONTAINERS_CHANGED=true
   log_info "Synchronizing services affected by source code update..."
-  if docker ps --format '{{.Names}}' | grep -qE '^brainsos-(app-)?auth-server$'; then
-    docker exec -i brainsos-app-auth-server ak shell -c "
+  AUTH_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-(app-)?auth-server$' | head -n 1 || true)"
+  if [ -n "${AUTH_CONTAINER}" ]; then
+    docker exec -i "${AUTH_CONTAINER}" ak shell -c "
 from authentik.providers.proxy.models import ProxyProvider
 for p in ProxyProvider.objects.all():
     p.access_token_validity = 'days=7'
@@ -1216,9 +1197,18 @@ else
   CONTAINERS_CHANGED=true
   if [ "${#COMPOSE_TARGETS[@]}" -gt 0 ]; then
     log_info "Recreating container(s): ${COMPOSE_TARGETS[*]}..."
-    docker compose up -d --no-deps "${COMPOSE_TARGETS[@]}"
     if [ "${TARGET_SERVICE}" = "caddy" ]; then
-      docker restart brainsos-ingress-caddy >/dev/null 2>&1 || true
+      # Avoid a second restart if `up -d` already recreated Caddy.
+      CADDY_CID_BEFORE="$(docker compose ps -q caddy 2>/dev/null || true)"
+      CADDY_STARTED_BEFORE="$(docker inspect -f '{{.State.StartedAt}}' "${CADDY_CID_BEFORE}" 2>/dev/null || true)"
+      docker compose up -d --no-deps "${COMPOSE_TARGETS[@]}"
+      CADDY_CID_AFTER="$(docker compose ps -q caddy 2>/dev/null || true)"
+      CADDY_STARTED_AFTER="$(docker inspect -f '{{.State.StartedAt}}' "${CADDY_CID_AFTER}" 2>/dev/null || true)"
+      if [ -n "${CADDY_CID_AFTER}" ] && [ "${CADDY_CID_BEFORE}" = "${CADDY_CID_AFTER}" ] && [ "${CADDY_STARTED_BEFORE}" = "${CADDY_STARTED_AFTER}" ]; then
+        docker restart brainsos-ingress-caddy >/dev/null 2>&1 || true
+      fi
+    else
+      docker compose up -d --no-deps "${COMPOSE_TARGETS[@]}"
     fi
     if [ -x "${REPO_ROOT}/scripts/setup/imds-guard.sh" ]; then
       "${REPO_ROOT}/scripts/setup/imds-guard.sh" --apply || log_warn "IMDS guard could not be applied."
@@ -1245,7 +1235,7 @@ log_info "Step 5/5: Probing in-network service health across all active planes (
 if [ "${DRY_RUN}" = false ]; then
   HEALTH_PASSED=false
   PROBE_DOMAIN="${BRAINSOS_DOMAIN:-localhost}"
-  for i in $(seq 1 "${HEALTH_TIMEOUT}"); do
+  for _ in $(seq 1 "${HEALTH_TIMEOUT}"); do
     ALL_DBS_OK=true
     LITELLM_OK=false
     LANGFUSE_OK=false

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import ssl
 import subprocess
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Mapping, Optional
+
+logger = logging.getLogger("brainsos_telemetry.openbao_client")
 
 TOOL_SECRET_KEYS = (
     "FIRECRAWL_API_KEY",
@@ -42,6 +45,13 @@ def _resolve_data_roots(repo_root: str, file_env: Mapping[str, str]) -> tuple[st
 
 
 def _is_inside_data_dir(candidate_path: str, data_roots: tuple[str, ...]) -> bool:
+    """Return True if ``candidate_path`` resolves inside ``data/`` (including via symlinks).
+
+    Security boundary: ``data/`` can be backed up, synced, or exposed to tools such as
+    code-server. Rejecting tokens/seal files inside ``data/`` guarantees OpenBao root or
+    writer credentials live strictly outside the workspace/backup tree (e.g. ``/etc/brainsos``
+    or ``~/.config/brainsos``).
+    """
     cand_real = os.path.realpath(os.path.expanduser(candidate_path))
     for root in data_roots:
         try:
@@ -86,6 +96,7 @@ def _build_ssl_context(repo_root: str, file_env: Mapping[str, str]) -> ssl.SSLCo
 
 
 def _load_external_token(repo_root: str, file_env: Mapping[str, str]) -> str:
+    """Load an OpenBao writer/seal token from host-only paths outside ``data/``."""
     data_roots = _resolve_data_roots(repo_root, file_env)
     home_cfg = os.path.join(os.path.expanduser("~"), ".config", "brainsos")
 
@@ -135,7 +146,8 @@ def _load_external_token(repo_root: str, file_env: Mapping[str, str]) -> str:
                 tok = str(data.get("root_token") or "").strip()
                 if tok:
                     return tok
-            except Exception:
+            except Exception as exc:
+                logger.debug("Failed reading OpenBao seal file %s: %s", seal_path, exc)
                 continue
     return ""
 
@@ -189,6 +201,29 @@ def _http_put_kv(
             raise RuntimeError(f"OpenBao HTTP {resp.status} storing secrets")
 
 
+def _merge_kv_updates(existing: Mapping[str, str], updates: Mapping[str, str]) -> Dict[str, str]:
+    """Merge non-empty secret updates into ``existing`` and delete keys cleared to ``""``."""
+    merged = dict(existing)
+    for k, v in updates.items():
+        if v:
+            merged[k] = v
+        else:
+            merged.pop(k, None)
+    return merged
+
+
+def _sync_kv_over_http(
+    addr: str,
+    token: str,
+    updates: Mapping[str, str],
+    ssl_ctx: ssl.SSLContext,
+) -> None:
+    """Read-modify-write OpenBao KV v2 over HTTPS so untouched secret keys survive updates."""
+    existing = _http_get_kv(addr, token, ssl_context=ssl_ctx)
+    merged = _merge_kv_updates(existing, updates)
+    _http_put_kv(addr, token, merged, ssl_context=ssl_ctx)
+
+
 def _discover_container_https_addr(container: str) -> str:
     try:
         proc = subprocess.run(
@@ -208,8 +243,8 @@ def _discover_container_https_addr(container: str) -> str:
                 ip = tok.strip()
                 if ip:
                     return f"https://{ip}:8200"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not inspect OpenBao container %s: %s", container, exc)
     return ""
 
 
@@ -241,14 +276,7 @@ def put_tool_secrets(
     ssl_ctx = _build_ssl_context(repo_root, env_map)
 
     if addr:
-        existing = _http_get_kv(addr, token, ssl_context=ssl_ctx)
-        merged = {**existing}
-        for k, v in filtered.items():
-            if v:
-                merged[k] = v
-            else:
-                merged.pop(k, None)
-        _http_put_kv(addr, token, merged, ssl_context=ssl_ctx)
+        _sync_kv_over_http(addr, token, filtered, ssl_ctx)
         return True
 
     if env_map.get("BRAINSOS_STAGE") == "test":
@@ -258,20 +286,14 @@ def put_tool_secrets(
     discovered_addr = _discover_container_https_addr(container)
     if discovered_addr:
         try:
-            existing = _http_get_kv(discovered_addr, token, ssl_context=ssl_ctx)
-            merged = {**existing}
-            for k, v in filtered.items():
-                if v:
-                    merged[k] = v
-                else:
-                    merged.pop(k, None)
-            _http_put_kv(discovered_addr, token, merged, ssl_context=ssl_ctx)
+            _sync_kv_over_http(discovered_addr, token, filtered, ssl_ctx)
             return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("OpenBao HTTPS sync to %s failed, falling back to docker exec: %s", discovered_addr, exc)
 
-    # Portable zero-host-port path (e.g. macOS Docker Desktop):
-    # pass token and JSON strictly via stdin into a 077 .vault-token file (never via container env vars or exec -e).
+    # Portable zero-host-port path (e.g. macOS Docker Desktop where bridge IPs aren't
+    # host-routable): pass the token strictly via stdin into a `umask 077` temp
+    # `.vault-token` file rather than `docker exec -e` (which exposes secrets in `/proc/<pid>/environ` and `ps`).
     get_exec = subprocess.run(
         [
             "docker",
@@ -299,15 +321,11 @@ def put_tool_secrets(
             raw = parsed.get("data", {}).get("data", {})
             if isinstance(raw, dict):
                 existing = {str(k): str(v) for k, v in raw.items() if v is not None}
-        except Exception:
+        except Exception as exc:
+            logger.debug("Failed parsing existing OpenBao KV JSON via docker exec: %s", exc)
             existing = {}
 
-    merged = {**existing}
-    for k, v in filtered.items():
-        if v:
-            merged[k] = v
-        else:
-            merged.pop(k, None)
+    merged = _merge_kv_updates(existing, filtered)
 
     put_exec = subprocess.run(
         [

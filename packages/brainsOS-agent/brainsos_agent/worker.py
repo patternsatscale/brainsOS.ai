@@ -43,6 +43,7 @@ from brainsos_agent.mail_runs import (
     canonical_session_id,
     compose_reply_body,
     failure_email_body,
+    reply_subject,
 )
 from brainsos_agent.models import AgentProfile, OutboundEmail
 
@@ -69,8 +70,8 @@ def _iface_ipv4(iface: str) -> str:
                     ip = line.split()[1].split("/")[0]
                     if ip:
                         return ip
-    except Exception:
-        pass
+    except Exception as err:
+        logger.debug("Interface IP lookup failed for %s: %s", iface, err)
     return ""
 
 
@@ -88,6 +89,11 @@ def _normalize_host_candidate(host: str) -> str | None:
 
 def _is_unspecified_host(host: str) -> bool:
     """Return True if *host* is empty or an unspecified/wildcard bind address."""
+    # Defense against parser-differential bind-address bypasses:
+    # Binding port 8000 to an unspecified wildcard address would expose the mail webhook
+    # on public interfaces. Checking IDNA (catches full-width Unicode digits), NUL bytes,
+    # ipaddress + ipv4_mapped (catches '::ffff:0.0.0.0'), and socket.inet_aton (catches
+    # shorthand IPv4 like '0.0' or '0x0') blocks all wildcard equivalents.
     candidate = _normalize_host_candidate(host)
     if candidate is None:
         return True
@@ -190,6 +196,9 @@ class SingleInstanceLock:
 
     def acquire(self) -> bool:
         """Attempts non-blocking exclusive lock acquisition. Returns True if acquired, False otherwise."""
+        # Why kernel-level flock(LOCK_EX | LOCK_NB) instead of a plain PID file:
+        # The OS kernel automatically releases the lock if the daemon crashes (even on SIGKILL),
+        # preventing stale lockfiles, and LOCK_NB fails immediately instead of hanging.
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             self.file_handle = open(self.lock_path, "a+")
@@ -322,6 +331,8 @@ class AgentQueueWorkerDaemon:
     async def handle_inbound_http(self, request: web.Request) -> web.Response:
         """HTTP endpoint receiving streamed raw RFC 822 emails (POST /api/v1/mail/inbound)."""
         try:
+            # Constant-time hmac.compare_digest prevents byte-by-byte timing attacks on
+            # X-Mail-Webhook-Secret; normal '==' short-circuits on the first mismatched byte.
             expected_secret = (
                 self.mail_webhook_secret
                 if self.mail_webhook_secret is not None
@@ -358,7 +369,8 @@ class AgentQueueWorkerDaemon:
                     }
                 )
 
-            # Check X-Spool-Filename header from agent-webhook.sh (strict basename containment, #388)
+            # Strip any directory prefix via os.path.basename() and verify is_relative_to()
+            # so untrusted X-Spool-Filename values cannot traverse outside spool_dir.
             raw_spool_filename = request.headers.get("X-Spool-Filename")
             spool_filename = os.path.basename(raw_spool_filename.replace("\\", "/")) if raw_spool_filename else ""
             if spool_filename and spool_filename not in (".", ".."):
@@ -461,8 +473,8 @@ class AgentQueueWorkerDaemon:
                             self._processed_spool_files.add(eml_file.name)
                             try:
                                 eml_file.with_suffix(".done").touch()
-                            except Exception:
-                                pass
+                            except OSError as touch_err:
+                                logger.debug("Could not write .done marker for %s: %s", eml_file, touch_err)
                             continue
 
                         profiles = self.load_profiles()
@@ -598,11 +610,7 @@ class AgentQueueWorkerDaemon:
             if not final_attempt:
                 raise
             logger.error("Email run for thread '%s' failed on final attempt: %s", inbound_email.thread_id, e)
-            clean_subj = (
-                inbound_email.subject
-                if inbound_email.subject.lower().startswith("re:")
-                else f"Re: {inbound_email.subject}"
-            )
+            clean_subj = reply_subject(inbound_email.subject)
             fail_text = failure_email_body(RUN_UNREACHABLE, agent_name=profile.name, reference=task.id)
             plain_body, html_body = compose_reply_body(fail_text, inbound_email)
             failure = OutboundEmail(
@@ -684,8 +692,9 @@ class AgentQueueWorkerDaemon:
         if agent_pass:
             client.password = agent_pass
 
-        # Determine appropriate From address:
-        # Internal emails on dgx use @dgx.local.brainsos.ai; external destinations use configured public domain
+        # Select the From: domain to match the destination: internal recipients
+        # (*.local / localhost / local.brainsos.ai) stay on the appliance's local domain,
+        # while external recipients use the public SES-verified domain so SPF/DKIM pass.
         sender_email = profile.email
         to_domain = outbound.to.split("@")[-1].lower() if "@" in outbound.to else ""
         local_domain_env = os.getenv("BRAINSOS_LOCAL_DOMAIN", "").strip().lower()

@@ -5,36 +5,42 @@
 # builds the native ARM64/AMD64 code-server image, and launches the service.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
 
-# Load environment variables
+# Load environment variables (set -a exports keys to child commands).
 if [ -f .env ]; then
   set -a
   . ./.env

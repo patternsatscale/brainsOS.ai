@@ -16,9 +16,9 @@ from brainsos_runner import (
 )
 
 from brainsos_agent.context import ContextAssembler
+from brainsos_agent.mail_runs import reply_subject
 from brainsos_agent.models import AgentProfile, OutboundEmail
 from brainsos_agent.runtime import AgentRuntime
-from brainsos_agent.souls import resolve_soul  # noqa: F401
 
 logger = logging.getLogger("brainsos_agent.adapters.runner")
 
@@ -65,14 +65,6 @@ class RunnerMailAdapter(AgentRuntime):
         self.memory_limit = memory_limit or "2g"
         self.cpu_limit = cpu_limit or "2.0"
         self.command = list(command) if command is not None else ["python3", "/app/server.py"]
-
-    def _assemble_system_prompt_with_working_memory(
-        self, profile: AgentProfile, resolved_soul: str | None = None
-    ) -> str:
-        """Injects global directives, persona (SOUL.md), OKF memory rules, and channel directives into system prompt."""
-        from brainsos_agent.prompts import assemble_system_prompt
-
-        return assemble_system_prompt(profile, resolved_soul=resolved_soul, channel="email")
 
     async def process_message(
         self,
@@ -157,7 +149,7 @@ class RunnerMailAdapter(AgentRuntime):
                 content=assistant_reply,
             )
 
-        clean_subj = email.subject if email.subject.lower().startswith("re:") else f"Re: {email.subject}"
+        clean_subj = reply_subject(email.subject)
 
         return OutboundEmail(
             to=email.sender,

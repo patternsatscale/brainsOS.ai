@@ -60,9 +60,15 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ami)           AMI_ID="${2:-}"; shift 2 ;;
-    --region)        AWS_REGION="${2:-}"; shift 2 ;;
-    --findings-file) FINDINGS_FILE="${2:-}"; shift 2 ;;
+    --ami)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--ami requires an AMI ID."; exit 1; }
+      AMI_ID="$2"; shift 2 ;;
+    --region)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--region requires a region name."; exit 1; }
+      AWS_REGION="$2"; shift 2 ;;
+    --findings-file)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--findings-file requires a file path."; exit 1; }
+      FINDINGS_FILE="$2"; shift 2 ;;
     --zero-fixable)  ZERO_FIXABLE=true; shift ;;
     --json)          JSON_OUTPUT=true; shift ;;
     --dry-run)       DRY_RUN=true; shift ;;
@@ -77,6 +83,9 @@ if [ -z "${FINDINGS_FILE}" ]; then
     usage
     exit 1
   fi
+elif [ "${DRY_RUN}" != true ] && [ ! -f "${FINDINGS_FILE}" ]; then
+  log_error "Findings file not found: ${FINDINGS_FILE}"
+  exit 1
 fi
 
 if [ "${DRY_RUN}" = true ]; then
@@ -158,7 +167,8 @@ PY_FETCH
   TARGET_JSON="${TMP_JSON}"
 fi
 
-python3 - "${TARGET_JSON}" "${AMI_ID:-local-file}" "${ZERO_FIXABLE}" "${JSON_OUTPUT}" <<'PY'
+# Under `set -e`, capture non-zero `python3` exit without `!` inverting `$?`.
+if python3 - "${TARGET_JSON}" "${AMI_ID:-local-file}" "${ZERO_FIXABLE}" "${JSON_OUTPUT}" <<'PY'
 import json
 import sys
 from collections import Counter
@@ -243,7 +253,11 @@ if not passed:
     sys.exit(1)
 sys.exit(0)
 PY
-STATUS=$?
+then
+  STATUS=0
+else
+  STATUS=$?
+fi
 
 if [ "${STATUS}" -ne 0 ]; then
   log_error "AMI vulnerability gate FAILED for ${AMI_ID:-${FINDINGS_FILE}}."

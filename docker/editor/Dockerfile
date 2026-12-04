@@ -51,14 +51,15 @@ RUN code-server --extensions-dir /opt/code-server/extensions --install-extension
     code-server --extensions-dir /opt/code-server/extensions --install-extension Gethnet.litellm-connector-copilot
 
 # Patch LiteLLM Connector extension, Foam views, and VS Code Workbench Chat / GitHub Auth:
-# 1. Remove "secret": true from Gethnet.litellm-connector-copilot apiKey field so code-server
-#    passes apiKey from chatLanguageModels.json directly without a GUI SecretStorage prompt.
+# 1. Remove "secret": true from Gethnet.litellm-connector-copilot apiKey field: headless
+#    browser code-server has no OS desktop keyring/SecretStorage daemon, so removing it
+#    lets code-server read apiKey from chatLanguageModels.json directly.
 # 2. Hide Foam explorer subviews by default.
 # 3. Disable startup auto-activation ("*") on built-in vscode.github extension so it never
 #    requests a GitHub session on workspace load.
-# 4. Patch VS Code workbench.web.main.internal.js and product.json so DefaultAccountService,
-#    ChatEntitlementContext, and ChatSetupAgent operate locally against brainsOS LiteLLM
-#    without ever prompting to sign into GitHub.
+# 4. Patch VS Code workbench.js / workbench.web.main.internal.js and product.json so
+#    DefaultAccountService, ChatEntitlementContext, and ChatSetupAgent operate locally
+#    against brainsOS LiteLLM without prompting for a GitHub login.
 USER root
 RUN LITELLM_PKG=$(find /opt/code-server/extensions -path "*/gethnet.litellm-connector-copilot-*/package.json" | head -1) && \
     python3 -c "import json, sys; f_path = sys.argv[1]; c = open(f_path).read().replace('\"secret\": true,', '').replace('\"secret\": true', ''); open(f_path, 'w').write(c); print('Patched:', f_path)" "${LITELLM_PKG}" && \

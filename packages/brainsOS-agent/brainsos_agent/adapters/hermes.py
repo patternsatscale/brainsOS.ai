@@ -42,10 +42,10 @@ from brainsos_agent.mail_runs import (
     compose_reply_body,
     failure_email_body,
     idempotency_key_for,
+    reply_subject,
 )
 from brainsos_agent.models import AgentProfile, OutboundEmail
 from brainsos_agent.runtime import AgentRuntime
-from brainsos_agent.souls import resolve_soul  # noqa: F401
 
 logger = logging.getLogger("brainsos_agent.hermes")
 
@@ -104,6 +104,8 @@ def resolve_runner_endpoint(
     path_suffix: str = "",
 ) -> str:
     """Resolve runner endpoint on host loopback or container bridge IP (when compose.appliance.yml unpublishes ports)."""
+    # Probe 127.0.0.1:<port> first for dev/Mac; if unpublished on the appliance
+    # (compose.appliance.yml), fall back to `docker inspect` for the container bridge IP.
     if explicit_url:
         return explicit_url.rstrip("/")
     env_val = os.getenv(env_var)
@@ -194,17 +196,11 @@ class HermesMailAdapter(AgentRuntime):
             )
         return resolved_target
 
-    def _assemble_system_prompt_with_working_memory(
-        self, profile: AgentProfile, resolved_soul: str | None = None
-    ) -> str:
-        """Injects global directives, persona (SOUL.md), OKF memory rules, and channel directives into system prompt."""
-        from brainsos_agent.prompts import assemble_system_prompt
-
-        return assemble_system_prompt(profile, resolved_soul=resolved_soul, channel="email")
-
     @staticmethod
     def _conversation_history(profile: AgentProfile, thread_id: str) -> list[dict[str, str]]:
         """OKF thread turns (single source of history), minus leaked infrastructure-error turns."""
+        # Filter out historical infrastructure errors from LLM context while leaving the
+        # auditable OKF Markdown transcript intact on disk.
         history: list[dict[str, str]] = []
         for turn in ContextAssembler.load_thread_turns(profile.memory_root, thread_id):
             role = turn.get("role")
@@ -474,7 +470,7 @@ class HermesMailAdapter(AgentRuntime):
             )
 
         plain_body, html_body = compose_reply_body(raw_reply, email)
-        clean_subj = email.subject if email.subject.lower().startswith("re:") else f"Re: {email.subject}"
+        clean_subj = reply_subject(email.subject)
         return OutboundEmail(
             to=email.sender,
             subject=clean_subj,

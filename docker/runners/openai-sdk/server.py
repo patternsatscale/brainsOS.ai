@@ -52,6 +52,8 @@ def _validate_agent_id(agent_id: str) -> str:
 def _load_dynamic_script(script_path_str: str, agent_id: str = "") -> Any:
     """Load a custom agent script strictly allowlisted to the calling agent's runner/agent directory."""
     clean_agent = _validate_agent_id(agent_id)
+    # Resolve symlinks and `..` segments first (`realpath`), then check `commonpath`
+    # so crafted paths or symlinks pointing outside the tenant directory are rejected.
     script_real = os.path.realpath(script_path_str)
     allowed_roots = [
         os.path.realpath(f"/data/runners/openai-sdk/{clean_agent}"),

@@ -38,6 +38,9 @@ def create_runner_app(
         request: AgentTurnRequest,
         x_runner_token: Optional[str] = Header(default=None, alias="X-Runner-Token"),
     ) -> AgentTurnResponse:
+        # Fail closed: an unconfigured RUNNER_AUTH_TOKEN returns 503 (never silently allow
+        # unauthenticated execution); missing/mismatched tokens return 401 via constant-time
+        # secrets.compare_digest to prevent timing side-channel leaks.
         expected_token = (auth_token if auth_token is not None else os.getenv("RUNNER_AUTH_TOKEN", "")).strip()
         if not expected_token:
             raise HTTPException(

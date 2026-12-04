@@ -1,6 +1,8 @@
+# Global options: `admin off` disables Caddy's local config API so containers cannot mutate routes.
 {
 	admin off
 	auto_https disable_redirects
+	# Run `replace` (OpenBao dark CSS injection) AFTER `encode` middleware ordering.
 	order replace after encode
 	# Clients connecting by bare IP send no SNI; serve the primary site certificate.
 	default_sni {$BRAINSOS_DOMAIN:localhost}
@@ -48,6 +50,8 @@
 # ==============================================================================
 # Authentik Identity Provider & Forward Auth Gateway Snippets (ALB OIDC + Outpost)
 # ==============================================================================
+# Strip all trusted identity headers sent by external clients BEFORE forward_auth runs
+# so callers cannot spoof X-Authentik-Username or X-Real-IP.
 (strip_auth_identity_headers) {
 	request_header -X-Authentik-Username
 	request_header -X-Authentik-Groups
@@ -62,6 +66,8 @@
 	request_header -X-Real-IP
 }
 
+# Local Authentik Outpost gate (when AWS ALB OIDC is disabled): fails closed to 503
+# during cold-boot outpost warmup or if Authentik redirects to 0.0.0.0.
 (portal_auth_gate_false) {
 	route {
 		request_header -X-Amzn-Oidc-Data
@@ -205,6 +211,8 @@
 	}
 }
 
+# Restricts sensitive admin routes (/editor, /git, /secrets, /runner, /proxy/ui) to
+# users belonging to the `authentik Admins` group (returns HTTP 403 otherwise).
 (authentik_admin_forward_auth) {
 	route {
 		import authentik_forward_auth
@@ -298,6 +306,8 @@
 (litellm_external_virtual_key_gateway) {
 	route {
 		import strip_auth_identity_headers
+		# Strip browser cookies so external API calls cannot piggyback on SSO sessions,
+		# and cap request bodies at 10MB to prevent memory exhaustion on the gateway.
 		request_header -Cookie
 		request_body {
 			max_size 10MB

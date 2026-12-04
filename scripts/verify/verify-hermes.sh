@@ -7,30 +7,23 @@
 
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 fi
 
 cd "${REPO_ROOT}"
@@ -72,23 +65,30 @@ if [ ! -d "${HOST_MEMORIES}" ] && [ -d "${REPO_ROOT}/data/memories" ]; then
   HOST_MEMORIES="${REPO_ROOT}/data/memories"
 fi
 
-if [ -f "${REPO_ROOT}/config/agents.local.yaml" ]; then
-  MANIFEST_FILE="${REPO_ROOT}/config/agents.local.yaml"
-elif [ -f "${REPO_ROOT}/config/agents.override.yaml" ]; then
-  MANIFEST_FILE="${REPO_ROOT}/config/agents.override.yaml"
+if [ -f "${REPO_ROOT}/data/settings/agents.yaml" ]; then
+  MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
+elif [ -f "${REPO_ROOT}/../data/settings/agents.yaml" ]; then
+  MANIFEST_FILE="${REPO_ROOT}/../data/settings/agents.yaml"
 else
-  MANIFEST_FILE="${REPO_ROOT}/config/agents.yaml"
+  MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
 fi
-PRIMARY_AGENT_ID=$(python3 -c 'import sys, yaml; m = yaml.safe_load(open(sys.argv[1])); print(m.get("agents", [{}])[0].get("id", "primary"))' "${MANIFEST_FILE}" 2>/dev/null || echo "primary")
+PRIMARY_AGENT_ID=$(python3 -c 'import sys, yaml
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    m = yaml.safe_load(fh) or {}
+print(m.get("agents", [{}])[0].get("id", "primary"))' "${MANIFEST_FILE}" 2>/dev/null || echo "primary")
 
-# Multi-tenant directory alignment (checks tenant partition if present)
-if [ -d "${HOST_WORKSPACE}/${PRIMARY_AGENT_ID}" ]; then
+# Multi-tenant directory alignment (prefers canonical agent-centric layout)
+if [ -d "${HOST_WORKSPACE}/${PRIMARY_AGENT_ID}/workspace" ]; then
+  HOST_WORKSPACE="${HOST_WORKSPACE}/${PRIMARY_AGENT_ID}/workspace"
+elif [ -d "${HOST_WORKSPACE}/${PRIMARY_AGENT_ID}" ]; then
   HOST_WORKSPACE="${HOST_WORKSPACE}/${PRIMARY_AGENT_ID}"
 elif [ -d "${HOST_WORKSPACE}/primary" ]; then
   HOST_WORKSPACE="${HOST_WORKSPACE}/primary"
 fi
 
-if [ -d "${HOST_MEMORIES}/${PRIMARY_AGENT_ID}" ]; then
+if [ -d "${HOST_MEMORIES}/${PRIMARY_AGENT_ID}/memories" ]; then
+  HOST_MEMORIES="${HOST_MEMORIES}/${PRIMARY_AGENT_ID}/memories"
+elif [ -d "${HOST_MEMORIES}/${PRIMARY_AGENT_ID}" ]; then
   HOST_MEMORIES="${HOST_MEMORIES}/${PRIMARY_AGENT_ID}"
 elif [ -d "${HOST_MEMORIES}/primary" ]; then
   HOST_MEMORIES="${HOST_MEMORIES}/primary"
@@ -98,17 +98,25 @@ elif [ -d "${HOST_MEMORIES}/tenants/primary" ]; then
   HOST_MEMORIES="${HOST_MEMORIES}/tenants/primary"
 fi
 
-# Detect service & container names (primary agent unit, terrastella, or legacy hermes)
-HERMES_SERVICE="agent-${PRIMARY_AGENT_ID}"
-if ! docker compose ps --services | grep -q "^agent-${PRIMARY_AGENT_ID}$"; then
-  if docker compose ps --services | grep -q "^agent-primary$"; then
+# Detect service & container names (shared runner-hermes preferred, with legacy fallbacks)
+HERMES_SERVICE="runner-hermes"
+HERMES_CONTAINER="brainsos-agent-runner-hermes"
+EXPECTED_UID="10001"
+if ! docker compose ps --services 2>/dev/null | grep -q "^runner-hermes$"; then
+  if docker compose ps --services 2>/dev/null | grep -q "^agent-${PRIMARY_AGENT_ID}$"; then
+    HERMES_SERVICE="agent-${PRIMARY_AGENT_ID}"
+    HERMES_CONTAINER="brainsos-agent-${PRIMARY_AGENT_ID}"
+    EXPECTED_UID="1000"
+  elif docker compose ps --services 2>/dev/null | grep -q "^agent-primary$"; then
     HERMES_SERVICE="agent-primary"
-  elif docker compose ps --services | grep -q "^hermes$"; then
+    HERMES_CONTAINER="brainsos-agent-primary"
+    EXPECTED_UID="1000"
+  elif docker compose ps --services 2>/dev/null | grep -q "^hermes$"; then
     HERMES_SERVICE="hermes"
+    HERMES_CONTAINER="brainsos-agent-hermes"
+    EXPECTED_UID="1000"
   fi
 fi
-
-HERMES_CONTAINER="brainsos-agent-${PRIMARY_AGENT_ID}"
 
 log_info "Running brainsOS Hermes Workspace & Persistence Verification..."
 log_info "Host Workspace Path: ${HOST_WORKSPACE}"
@@ -119,18 +127,18 @@ log_info "Target Service:      ${HERMES_SERVICE} (${HERMES_CONTAINER})"
 # 1. Container Running & Health Check
 # ------------------------------------------------------------------------------
 log_info "Step 1: Checking Hermes container status..."
-if ! docker compose ps --services --filter "status=running" | grep -q "^${HERMES_SERVICE}$"; then
+if ! docker compose ps --services --filter "status=running" 2>/dev/null | grep -q "^${HERMES_SERVICE}$"; then
   log_warn "${HERMES_SERVICE} container is not running. Starting ${HERMES_SERVICE}..."
   docker compose up -d "${HERMES_SERVICE}"
   sleep 4
 fi
 
-CONTAINER_USER=$(docker compose exec -T "${HERMES_SERVICE}" id -u hermes)
-if [ "${CONTAINER_USER}" != "1000" ]; then
-  log_error "Hermes container user is UID ${CONTAINER_USER} (expected 1000: unprivileged hermes)."
+CONTAINER_USER=$(docker compose exec -T "${HERMES_SERVICE}" id -u)
+if [ "${CONTAINER_USER}" != "${EXPECTED_UID}" ]; then
+  log_error "Hermes container user is UID ${CONTAINER_USER} (expected ${EXPECTED_UID}: unprivileged runner user)."
   exit 1
 fi
-log_success "Hermes container verified configured with unprivileged UID 1000."
+log_success "Hermes container verified configured with unprivileged UID ${EXPECTED_UID}."
 
 # ------------------------------------------------------------------------------
 # 2. Web Dashboard & Gateway Reachability
@@ -163,12 +171,12 @@ else
   exit 1
 fi
 
-log_info "Step 2D: Checking Caddy reverse proxy routing for api.hermes.${BRAINSOS_DOMAIN}..."
-CADDY_API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: api.hermes.${BRAINSOS_DOMAIN}" -H "Authorization: Bearer ${API_SERVER_KEY}" "http://127.0.0.1:${CADDY_HTTP_PORT}/v1/models" || echo "failed")
+log_info "Step 2D: Checking Caddy reverse proxy routing for hermes.runner.${BRAINSOS_DOMAIN}..."
+CADDY_API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: hermes.runner.${BRAINSOS_DOMAIN}" -H "Authorization: Bearer ${API_SERVER_KEY}" "http://127.0.0.1:${CADDY_HTTP_PORT}/v1/models" || echo "failed")
 if [ "${CADDY_API_STATUS}" == "200" ]; then
-  log_success "Caddy ingress routes to Hermes API at api.hermes.${BRAINSOS_DOMAIN} (HTTP 200)."
+  log_success "Caddy ingress routes to Hermes runner at hermes.runner.${BRAINSOS_DOMAIN} (HTTP 200)."
 else
-  log_error "Caddy ingress failed for api.hermes.${BRAINSOS_DOMAIN}: expected HTTP 200, got '${CADDY_API_STATUS}'."
+  log_error "Caddy ingress failed for hermes.runner.${BRAINSOS_DOMAIN}: expected HTTP 200, got '${CADDY_API_STATUS}'."
   exit 1
 fi
 
@@ -227,12 +235,14 @@ rm -f "${HOST_WORKSPACE}/test_marker.txt"
 # ------------------------------------------------------------------------------
 log_info "Step 5: Verifying dynamic brainsOS MCP Server & Zero Hermes Native Tool Injection..."
 
-# 5A: Verify legacy plugins directory is completely purged from repository
-if [ -d "${REPO_ROOT}/docker/hermes/plugins" ]; then
-  log_error "Technical debt violation: legacy 'docker/hermes/plugins' still exists on host."
-  exit 1
-fi
-log_success "Legacy 'docker/hermes/plugins' verified completely purged from repository."
+# 5A: Verify active Hermes plugins directory matches compose.agents.yml mounts
+for _plugin_dir in "docker/hermes/plugins/model-providers" "docker/hermes/plugins/observability/langfuse"; do
+  if [ ! -d "${REPO_ROOT}/${_plugin_dir}" ]; then
+    log_error "Missing expected Hermes plugin directory: ${_plugin_dir}"
+    exit 1
+  fi
+done
+log_success "Active Hermes plugins (model-providers, langfuse) present in docker/hermes/plugins."
 
 # 5B: Verify zero custom brainsOS tools directly injected into Hermes native tool list
 NATIVE_POLLUTION_CHECK=$(docker compose exec -T "${HERMES_SERVICE}" python3 -c '
@@ -297,7 +307,10 @@ fi
 # 6. Memory Plane Purity Verification
 # ------------------------------------------------------------------------------
 log_info "Step 6: Verifying Memory Plane purity (Rule 1)..."
-DISALLOWED_IN_MEMORIES=$(find "${HOST_MEMORIES}" -type f -name "*.db" -o -name "*.sqlite" -o -name "*.pyc" 2>/dev/null || true)
+# Parentheses are mandatory here because `find` gives `-a` (implicit AND)
+# higher precedence than `-o`; without `\( ... \)`, `-type f` only binds to
+# the first `-name "*.db"` branch and lets directories/symlinks match the rest.
+DISALLOWED_IN_MEMORIES=$(find "${HOST_MEMORIES}" -type f \( -name "*.db" -o -name "*.sqlite" -o -name "*.pyc" \) 2>/dev/null || true)
 if [ -n "${DISALLOWED_IN_MEMORIES}" ]; then
   log_error "Disallowed non-OKF runtime files detected in memories plane: ${DISALLOWED_IN_MEMORIES}"
   exit 1
@@ -334,19 +347,23 @@ else
   exit 1
 fi
 
-log_info "Step 9: Verifying Gateway reachability via proxy.local from Hermes..."
-GATEWAY_HEALTH=$(docker compose exec -T "${HERMES_SERVICE}" curl -s -H "Authorization: Bearer ${TERRASTELLA_LITELLM_KEY:-${HERMES_LITELLM_KEY:-}}" http://proxy.local:4000/health || echo "failed")
-if echo "${GATEWAY_HEALTH}" | grep -q "healthy"; then
-  log_success "Inference gateway reachable via proxy.local:4000 with virtual key."
+log_info "Step 9: Verifying L7 sandbox-gateway reachability via litellm:4000/v1/models from Hermes..."
+GATEWAY_STATUS=$(docker compose exec -T "${HERMES_SERVICE}" curl -s -o /dev/null -w "%{http_code}" \
+  -H "Authorization: Bearer ${LITELLM_API_KEY:-${HERMES_LITELLM_KEY:-}}" \
+  "http://litellm:4000/v1/models" 2>/dev/null || echo "000")
+if printf '%s\n' "${GATEWAY_STATUS}" | grep -qE '^(200|401)$'; then
+  log_success "Inference gateway reachable via http://litellm:4000/v1/models (HTTP ${GATEWAY_STATUS})."
 else
-  log_warn "Gateway health check output from proxy.local:4000: ${GATEWAY_HEALTH}"
+  log_warn "Gateway check output from http://litellm:4000/v1/models: HTTP ${GATEWAY_STATUS}"
 fi
 
 # ------------------------------------------------------------------------------
 # 10. Git Secret Hygiene Verification
 # ------------------------------------------------------------------------------
-WS_CHECK_DIR="data/agent_workspaces/"
-if [ ! -d "${WS_CHECK_DIR}" ] && [ -d "data/workspace/" ]; then
+WS_CHECK_DIR="data/agents/"
+if [ ! -d "${WS_CHECK_DIR}" ] && [ -d "data/agent_workspaces/" ]; then
+  WS_CHECK_DIR="data/agent_workspaces/"
+elif [ ! -d "${WS_CHECK_DIR}" ] && [ -d "data/workspace/" ]; then
   WS_CHECK_DIR="data/workspace/"
 fi
 UNTRACKED_WORKSPACE=$(git ls-files -o --exclude-standard "${WS_CHECK_DIR}" 2>/dev/null | grep -v "${WS_CHECK_DIR}\.gitkeep$" || true)

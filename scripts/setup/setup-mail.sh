@@ -7,10 +7,17 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+    # shellcheck source=../lib/common.sh
+    source "${_COMMON_LIB}"
+    REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+    REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+fi
 ENV_FILE="${BRAINSOS_ENV_FILE:-$REPO_ROOT/.env}"
 
-# Source host environment if present
+# Source host environment if present (set -a exports keys to child commands).
 if [[ -f "$ENV_FILE" ]]; then
     set -a
     # shellcheck disable=SC1090
@@ -56,8 +63,9 @@ is_mail_placeholder() {
 
 resolve_mail_password() {
     local var_name="$1"
-    local cur_val=""
-    eval "cur_val=\"\${${var_name}:-}\""
+    # Bash indirect variable lookup (${!var_name:-}) safely reads the variable named
+    # by var_name without resorting to `eval`.
+    local cur_val="${!var_name:-}"
     if ! is_mail_placeholder "$cur_val"; then
         printf '%s' "$cur_val"
         return 0

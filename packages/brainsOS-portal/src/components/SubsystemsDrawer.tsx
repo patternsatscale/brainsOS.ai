@@ -11,6 +11,24 @@ interface SubsystemsDrawerProps {
   user?: AuthenticatedUser;
 }
 
+/**
+ * Resolve the display hostname for the running appliance.
+ *
+ * Runtime `window.location.hostname` overrides build-time `VITE_APPLIANCE_HOST` whenever
+ * non-loopback so pre-built AMI static bundles work on any EC2/LAN hostname without rebuilding.
+ */
+function resolveApplianceHost(): string {
+  const browserHost = typeof window !== 'undefined' ? window.location.hostname : '';
+  if (browserHost && browserHost !== 'localhost' && browserHost !== '127.0.0.1') {
+    return browserHost;
+  }
+  const buildHost = import.meta.env.VITE_APPLIANCE_HOST;
+  if (buildHost && buildHost !== 'localhost' && buildHost !== '127.0.0.1') {
+    return buildHost;
+  }
+  return browserHost || 'local.brainsos.ai';
+}
+
 export const SubsystemsDrawer: React.FC<SubsystemsDrawerProps> = ({
   isOpen,
   onClose,
@@ -19,9 +37,12 @@ export const SubsystemsDrawer: React.FC<SubsystemsDrawerProps> = ({
   user,
 }) => {
   const handleOpenExternal = (e: React.MouseEvent, route: string) => {
+    // Stop bubbling so clicking the external-tab icon doesn't also switch the card's active tab.
     e.stopPropagation();
     window.open(route, '_blank');
   };
+
+  const applianceHost = resolveApplianceHost();
 
   return (
     <>
@@ -69,7 +90,7 @@ export const SubsystemsDrawer: React.FC<SubsystemsDrawerProps> = ({
             </button>
           </div>
 
-          {/* Subsystem Launch Cards */}
+          {/* Subsystem Launch Cards (uses <div> rather than <button> because HTML forbids nested <button> elements) */}
           <div className="space-y-1.5 max-h-[calc(100vh-12rem)] overflow-y-auto pr-0.5">
             {Object.values(SUBSYSTEMS).map((sub) => (
               <div
@@ -138,12 +159,8 @@ export const SubsystemsDrawer: React.FC<SubsystemsDrawerProps> = ({
           <div className="font-mono text-[10.5px] text-slate-400 space-y-1">
             <div className="flex items-center justify-between">
               <span className="text-slate-500">Appliance Host:</span>
-              <span className="text-[#00f2fe] font-medium truncate max-w-[165px]" title={typeof window !== 'undefined' ? window.location.hostname : 'local.brainsos.ai'}>
-                {(typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1')
-                  ? window.location.hostname
-                  : ((import.meta.env.VITE_APPLIANCE_HOST && import.meta.env.VITE_APPLIANCE_HOST !== 'localhost' && import.meta.env.VITE_APPLIANCE_HOST !== '127.0.0.1')
-                      ? import.meta.env.VITE_APPLIANCE_HOST
-                      : (typeof window !== 'undefined' ? window.location.hostname : 'local.brainsos.ai'))}
+              <span className="text-[#00f2fe] font-medium truncate max-w-[165px]" title={applianceHost}>
+                {applianceHost}
               </span>
             </div>
             <div className="flex items-center justify-between">

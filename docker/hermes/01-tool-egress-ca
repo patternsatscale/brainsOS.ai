@@ -3,9 +3,9 @@ set -e
 
 # ==============================================================================
 # brainsOS: Tool Egress Proxy CA Trust Boot Hook
-# Automatically trusts mitmproxy's root certificate authority on boot
-# so curl, Python (requests, httpx, urllib), Node, etc. trust intercepted
-# outbound HTTPS traffic without disabling TLS verification.
+# Runs under s6-overlay `cont-init.d` as root BEFORE dropping privileges to
+# UID/GID 10001:10001, allowing it to fix /opt/data ownership and install
+# mitmproxy's root CA so curl, Python, and Node trust intercepted HTTPS cleanly.
 # ==============================================================================
 
 # Ensure bind-mounted /opt/data state directory is writable by rootless hermes (10001:10001) (#382, #400)
@@ -39,7 +39,7 @@ fi
 # brainsOS: Hermes Dashboard Verified Reverse-Proxy Token Gate (#334, #400)
 # Caddy enforces Authentik admin forward_auth at /runner* and injects a shared
 # X-Hermes-Proxy-Token / X-Runner-Token header. Reject any direct container access
-# that lacks a verified proxy token (fail closed).
+# via constant-time hmac.compare_digest (503 if unconfigured, 401 on mismatch).
 # ==============================================================================
 if [ -f /opt/hermes/hermes_cli/web_server.py ]; then
     PYTHON_BIN="/opt/hermes/.venv/bin/python"

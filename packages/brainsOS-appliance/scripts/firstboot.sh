@@ -105,6 +105,7 @@ EOF
       exit 0
       ;;
     *)
+      # Ignore unrecognized cloud-init/caller flags instead of aborting boot on a fresh EC2 instance.
       shift
       ;;
   esac
@@ -118,6 +119,16 @@ fi
 if [ -z "${REPO_ROOT}" ]; then
   REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
+
+# Self-contained Python + CSPRNG helper (defined inline rather than sourcing scripts/lib/ so
+# standalone unit-test harnesses copying firstboot.sh with shutil.copy2 work unmodified).
+PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+[ ! -x "${PYTHON_BIN}" ] && PYTHON_BIN="$(command -v python3 || echo python3)"
+gen_hex() {
+  local bytes="${1:-32}"
+  "${PYTHON_BIN}" -c "import secrets, sys; print(secrets.token_hex(int(sys.argv[1])))" "${bytes}" 2>/dev/null \
+    || openssl rand -hex "${bytes}"
+}
 
 MOUNT_ROOT="${MOUNT_ROOT%/}"
 if [ -n "${MOUNT_ROOT}" ]; then
@@ -421,17 +432,15 @@ fi
 is_fqdn() { [[ "$1" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; }
 is_ipv4() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; }
 
-_FB_PY="${REPO_ROOT}/.venv/bin/python"
-[ ! -x "${_FB_PY}" ] && _FB_PY="$(command -v python3 || echo python3)"
-
-# Fallback values if not on AWS EC2 (cryptographically random 128-bit token persisted 0600)
+# Fallback values if not on AWS EC2 (cryptographically random 128-bit token persisted 0600 atomically
+# via same-directory temp file + chmod + mv -f so interrupted boots never leave a readable partial file).
 BOOTSTRAP_TOKEN_FILE="${TARGET_DATA_DIR}/control_plane/bootstrap-token"
 if [ -z "${INSTANCE_ID}" ]; then
   if [ -f "${BOOTSTRAP_TOKEN_FILE}" ]; then
     INSTANCE_ID="$(tr -d '[:space:]' < "${BOOTSTRAP_TOKEN_FILE}" 2>/dev/null || true)"
   fi
   if [ -z "${INSTANCE_ID}" ]; then
-    _RAND_HEX="$("${_FB_PY}" -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || openssl rand -hex 16)"
+    _RAND_HEX="$(gen_hex 16)"
     INSTANCE_ID="bt-${_RAND_HEX}"
   fi
   if [ "${DRY_RUN}" != true ]; then
@@ -546,14 +555,14 @@ esac
 #     Runs before brainsos.service starts Caddy so TLS-ALPN-01 / HTTP-01 resolves.
 # ------------------------------------------------------------------------------
 SYNC_DDNS_SCRIPT="${REPO_ROOT}/scripts/control/sync-route53-ddns.py"
-PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
-[ ! -x "${PYTHON_BIN}" ] && PYTHON_BIN="$(command -v python3 || echo python3)"
 LAST_SYNCED_IP=""
 
 is_hex256() {
   [[ "${1:-}" =~ ^[0-9a-fA-F]{64}$ ]]
 }
 
+# Resolve/persist BRAINSOS_DDNS_OWNER_SECRET and export it BEFORE calling sync-route53-ddns.py
+# so the EC2 Route 53 TXT ownership record matches the host secret file from boot #1.
 DDNS_SECRET_FILE="${TARGET_DATA_DIR}/control_plane/ddns-owner-secret"
 DDNS_OWNER_SECRET=""
 if [ -f "${TARGET_ENV}" ]; then
@@ -572,7 +581,7 @@ if [ -z "${DDNS_OWNER_SECRET}" ] && is_hex256 "${BRAINSOS_DDNS_OWNER_SECRET:-}";
   DDNS_OWNER_SECRET="${BRAINSOS_DDNS_OWNER_SECRET}"
 fi
 if [ -z "${DDNS_OWNER_SECRET}" ]; then
-  DDNS_OWNER_SECRET="$("${PYTHON_BIN}" -c "import secrets; print(secrets.token_hex(32))" 2>/dev/null || openssl rand -hex 32)"
+  DDNS_OWNER_SECRET="$(gen_hex 32)"
 fi
 if [ "${DRY_RUN}" != true ]; then
   mkdir -p "${TARGET_DATA_DIR}/control_plane"
@@ -709,27 +718,27 @@ if [ -f "${TARGET_ENV}" ]; then
   for _sec_key in CADDY_INGRESS_TOKEN GITEA_SECRET_KEY GITEA_INTERNAL_TOKEN TOOL_EGRESS_PROXY_SECRET AUTH_OPENBAO_CLIENT_SECRET AUTH_LITELLM_CLIENT_SECRET AUTH_LANGFUSE_CLIENT_SECRET LENS_ADMIN_TOKEN LENS_GATEWAY_SECRET LITELLM_LENS_SERVICE_TOKEN; do
     _existing_val="$(grep -E "^${_sec_key}=" "${TARGET_ENV}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | tr -d '[:space:]' || true)"
     if [ -z "${_existing_val}" ] || [[ "${_existing_val}" == brainsos_gitea_* ]] || [[ "${_existing_val}" == tool_egress_proxy_secret* ]] || [[ "${_existing_val}" == brainsos_openbao_secret* ]] || [[ "${_existing_val}" == brainsos_litellm_secret* ]] || [[ "${_existing_val}" == brainsos_langfuse_secret* ]] || [[ "${_existing_val}" == brainsos_lens_* ]] || [[ "${_existing_val}" == auth_*_client_secret* ]] || [[ "${_existing_val}" == *change_me* ]] || [[ "${_existing_val}" == *change-me* ]]; then
-      _new_val="$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(32))')"
+      _new_val="$(gen_hex 32)"
       "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${TARGET_ENV}" "${_sec_key}=${_new_val}"
       chmod 600 "${TARGET_ENV}"
     fi
   done
   _lens_ch_val="$(grep -E '^LENS_CLICKHOUSE_PASSWORD=' "${TARGET_ENV}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | tr -d '[:space:]' || true)"
   if [ -z "${_lens_ch_val}" ] || [[ "${_lens_ch_val}" == lens_clickhouse_password* ]] || [[ "${_lens_ch_val}" == *change_me* ]] || [[ "${_lens_ch_val}" == *change-me* ]]; then
-    _new_lens_ch="$(openssl rand -hex 20 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(20))')"
+    _new_lens_ch="$(gen_hex 20)"
     "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${TARGET_ENV}" "LENS_CLICKHOUSE_PASSWORD=${_new_lens_ch}"
     chmod 600 "${TARGET_ENV}"
   fi
   _ch_val="$(grep -E '^CLICKHOUSE_PASSWORD=' "${TARGET_ENV}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | tr -d '[:space:]' || true)"
   if [ -z "${_ch_val}" ] || [ "${_ch_val}" = "clickhouse" ] || [[ "${_ch_val}" == *change_me* ]]; then
-    _new_ch="$(openssl rand -hex 20 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(20))')"
+    _new_ch="$(gen_hex 20)"
     "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${TARGET_ENV}" "CLICKHOUSE_PASSWORD=${_new_ch}"
     chmod 600 "${TARGET_ENV}"
   fi
   for _mail_key in ADMIN_MAIL_PASSWORD OPERATOR_MAIL_PASSWORD TERRASTELLA_MAIL_PASSWORD BAWTFORD_MAIL_PASSWORD MARVIN_MAIL_PASSWORD PING_MAIL_PASSWORD CLAUDE_MAIL_PASSWORD GPT_MAIL_PASSWORD; do
     _m_val="$(grep -E "^${_mail_key}=" "${TARGET_ENV}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | tr -d '[:space:]' || true)"
     if [ -z "${_m_val}" ] || [[ "${_m_val}" == *change_me* ]] || [[ "${_m_val}" == brainsos_* ]]; then
-      _new_m="$(openssl rand -hex 16 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(16))')"
+      _new_m="$(gen_hex 16)"
       "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${TARGET_ENV}" "${_mail_key}=${_new_m}"
       chmod 600 "${TARGET_ENV}"
     fi
@@ -753,7 +762,7 @@ else
   # --------------------------------------------------------------------------
   # 3. Appliance Overrides
   # --------------------------------------------------------------------------
-  gen_secret() { python3 -c 'import secrets, sys; print(secrets.token_hex(int(sys.argv[1])))' "${1:-20}"; }
+  gen_secret() { gen_hex "${1:-20}"; }
 
   ADMIN_EMAIL_DEFAULT="${APPLIANCE_ADMIN_USERNAME}@${APPLIANCE_LOCAL_DOMAIN}"
   if [[ "${ADMIN_EMAIL_DEFAULT}" == *.local ]]; then
@@ -850,6 +859,7 @@ sync_linux_admin_accounts() {
   fi
   usermod -aG sudo,docker admin 2>/dev/null || usermod -aG sudo admin 2>/dev/null || true
   if command -v passwd >/dev/null 2>&1; then
+    # Lock local password auth for `admin` so login relies exclusively on EC2 SSH keys or AWS SSM.
     passwd -l admin 2>/dev/null || true
   fi
   if [ -d /home/admin ]; then

@@ -7,38 +7,44 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+# Why: Single-file pytest sandboxes copy scripts without `scripts/lib/`; provide
+# inline logging helpers when `common.sh` is absent.
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 cd "${REPO_ROOT}"
 
 REMOTE_REPO="patternsatscale/CindyPawford-Online"
 AGENT_ID="${AGENT_ID:-bawtford}"
-CONTAINER="brainsos-agent-${AGENT_ID}"
+MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
+[ -f "${MANIFEST_FILE}" ] || MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
+
+RUNNER_SERVICE="runner-hermes"
+CONTAINER="brainsos-agent-runner-hermes"
+if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qw "brainsos-agent-${AGENT_ID}"; then
+  RUNNER_SERVICE="agent-${AGENT_ID}"
+  CONTAINER="brainsos-agent-${AGENT_ID}"
+fi
+
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}"
 AGENT_DIR="${DATA_ROOT}/agents/${AGENT_ID}"
 if [ ! -d "${AGENT_DIR}" ] && [ -d "${REPO_ROOT}/data/agents/${AGENT_ID}" ]; then
@@ -59,12 +65,15 @@ log_info "  Running Cindy Pawford Protected CI/CD Verification Suite (#98) "
 log_info "================================================================="
 
 # ------------------------------------------------------------------------------
-# Test 1: Manifest Synchronization & Compose Topology Drift Check
+# Test 1: Declarative Manifest & Compose Topology Check
 # ------------------------------------------------------------------------------
-log_info "Test 1: Validating fleet manifest synchronization & compose topology..."
+log_info "Test 1: Validating declarative fleet manifest & compose topology..."
 
-"${REPO_ROOT}/scripts/control/sync-agents.sh" --check
-log_success "Fleet manifest drift check passed (config/agents.yaml is 100% in sync)."
+[ -f "${MANIFEST_FILE}" ] || {
+  log_error "Missing declarative agents manifest (${MANIFEST_FILE})."
+  exit 1
+}
+log_success "Declarative manifest verified (${MANIFEST_FILE})."
 
 docker compose config -q
 log_success "Docker Compose configuration validated successfully."
@@ -75,11 +84,13 @@ log_success "Docker Compose configuration validated successfully."
 log_info "Test 2: Verifying container filesystem masking on /app/html/.github..."
 
 if ! docker ps --format '{{.Names}}' | grep -qw "${CONTAINER}"; then
-  log_info "Starting agent container '${CONTAINER}'..."
-  docker compose up -d "agent-${AGENT_ID}"
+  log_info "Starting runner container '${CONTAINER}' (${RUNNER_SERVICE})..."
+  docker compose up -d "${RUNNER_SERVICE}"
   sleep 2
 fi
 
+# Mechanism: Query Docker's mount table with a Go template to confirm `/app/html/.github`
+# is mounted read-only (`RW: false`), preventing the agent from editing CI workflows.
 GITHUB_MOUNT_RW=$(docker inspect "${CONTAINER}" --format '{{range .Mounts}}{{if eq .Destination "/app/html/.github"}}{{.RW}}{{end}}{{end}}')
 
 if [ "${GITHUB_MOUNT_RW}" = "false" ]; then
@@ -154,7 +165,6 @@ log_info "Test 5: Testing autonomous PR flow and CloudFront invalidation..."
 
 TIMESTAMP=$(date +%s)
 TEST_BRANCH="test/cicd-verify-${TIMESTAMP}"
-ORIGINAL_HEAD=$(git -C "${SITE_DIR}" rev-parse HEAD)
 
 log_info "Creating test verification branch '${TEST_BRANCH}' in ${SITE_DIR}..."
 git -C "${SITE_DIR}" checkout -b "${TEST_BRANCH}"
@@ -180,6 +190,8 @@ log_success "Created PR #${PR_NUM}: ${PR_URL}"
 log_info "Waiting for 'Guard Protected Paths' status check to report on PR #${PR_NUM}..."
 GUARD_PASSED=false
 for attempt in {1..30}; do
+  # Why: `|| true` prevents `set -e` from aborting the retry loop if GitHub has not
+  # yet registered the status check on early polling iterations.
   CHECK_STATUS=$(gh pr view "${PR_NUM}" --repo "${REMOTE_REPO}" --json statusCheckRollup --jq '.statusCheckRollup[]? | select(.name == "Guard Protected Paths") | .conclusion' || true)
   if [ "${CHECK_STATUS}" = "SUCCESS" ]; then
     log_success "'Guard Protected Paths' status check PASSED."

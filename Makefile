@@ -4,12 +4,16 @@
 
 SHELL := /usr/bin/env bash
 
+# `?= ` assigns only if unset, and `$(wildcard ...)` prefers the repo-local `.venv`
+# when present while falling back to PATH tools in CI or global installs.
 VENV_DIR ?= .venv
 PYTEST ?= $(if $(wildcard $(VENV_DIR)/bin/pytest),$(VENV_DIR)/bin/pytest,pytest)
 RUFF ?= $(if $(wildcard $(VENV_DIR)/bin/ruff),$(VENV_DIR)/bin/ruff,ruff)
 MYPY ?= $(if $(wildcard $(VENV_DIR)/bin/mypy),$(VENV_DIR)/bin/mypy,mypy)
 
-.PHONY: help install setup env urls reload_env reload-env up down stop-all nuke destroy test lint emergency-stop runner-base runners runner-hermes runner-openai runner-claude backup restore email-ingress email-test skills skills-sync build images trust-ca ssl-wildcard deploy-infra models-pull models-check langfuse langfuse-setup langfuse-status langfuse-stop langfuse-sync lens-setup lens-status update update-check prune-logs build-ami set-domain
+# `.PHONY` marks command targets that do not produce files on disk so GNU Make
+# always runs them even if a matching file or directory exists in the repo root.
+.PHONY: help install setup env urls reload_env reload-env refresh-env refresh_env up down stop-all nuke destroy test lint emergency-stop runner-base runners runner-hermes burn-hermes runner-openai runner-claude backup restore email-ingress email-test skills skills-sync build images portal-build portal-setup portal-verify portal trust-ca ssl-wildcard deploy-infra models-pull models-check langfuse langfuse-setup langfuse-status langfuse-stop langfuse-sync lens-setup lens-status update update-check prune-logs build-ami set-domain
 
 STAGE ?= $(if $(BRAINSOS_STAGE),$(BRAINSOS_STAGE),osx)
 
@@ -47,7 +51,7 @@ help:
 	@echo "  make lint           - Run ruff linter and mypy type checks"
 	@echo "  make runner-base    - Build base runner container image (brainsos-runner-base:latest)"
 	@echo "  make runners        - Build all runner images (hermes, openai, claude)"
-	@echo "  make emergency-stop - Instantly terminate agent runner container"
+	@echo "  make emergency-stop - Halt agent runners, stop worker & revoke keys (ARGS=<tenant>|all)"
 
 models-pull:
 	@scripts/setup/setup-models.sh $(ARGS)
@@ -204,8 +208,11 @@ lint:
 	@$(RUFF) check packages/
 	@$(MYPY) packages/
 
+# Kill the warm runner immediately via Compose, then run the full kill-switch
+# (ephemeral tenant sandboxes, host queue worker, and LiteLLM virtual key revocation).
 emergency-stop:
-	@docker compose kill hermes-runner 2>/dev/null || true
+	@docker compose kill runner-hermes 2>/dev/null || true
+	@scripts/control/emergency-stop.sh $(ARGS)
 
 backup:
 	@scripts/control/backup.sh

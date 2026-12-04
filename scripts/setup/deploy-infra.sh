@@ -4,23 +4,27 @@
 # Deploys Route 53 DNS, public redirect, Caddy ACME IAM credentials, and SES.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 cd "${REPO_ROOT}"
 
 # Precondition: Rule 13
@@ -29,7 +33,7 @@ if [ ! -f .env ]; then
   exit 1
 fi
 
-# Load root .env
+# Load root .env (set -a exports keys to child npx/sst processes).
 set -a
 . ./.env
 set +a
@@ -45,6 +49,10 @@ INFRA_DIR="${REPO_ROOT}/infra"
 STAGE="production"
 DRY_RUN=false
 
+usage() {
+  echo "Usage: $(basename "$0") [--dry-run] [--stage <production|prod|staging|dev>] [-h|--help]"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
@@ -52,15 +60,21 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --stage)
-      STAGE="$2"
+      STAGE="${2:?--stage requires a stage name}"
       shift 2
       ;;
     production|prod|staging|dev)
       STAGE="$1"
       shift
       ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
     *)
-      shift
+      log_error "Unknown option: $1"
+      usage >&2
+      exit 1
       ;;
   esac
 done

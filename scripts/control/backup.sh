@@ -5,42 +5,56 @@
 # into timestamped gzip archives with retention pruning and safe restoration.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
+# umask 077 ensures created archives and temp SQL dumps are owner-only (0600/0700).
 umask 077
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-}"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-fi
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: test_update_engine.py copies backup.sh alone into tmp_path.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
 
-# Load environment configuration
+# Guarantee any temporary staging/restore directory (which may hold unencrypted
+# SQL dumps in /tmp) is deleted even on error or Ctrl-C.
+_ACTIVE_TMP_DIR=""
+_cleanup_tmp_dir() {
+  if [ -n "${_ACTIVE_TMP_DIR:-}" ] && [ -d "${_ACTIVE_TMP_DIR}" ]; then
+    rm -rf "${_ACTIVE_TMP_DIR}"
+  fi
+}
+trap _cleanup_tmp_dir EXIT
+
+# Load environment configuration (set -a exports keys to child commands).
 _EXPLICIT_DATA_DIR="${BRAINSOS_DATA_DIR:-}"
 if [ ! -f "${REPO_ROOT}/.env" ]; then
   log_error "Missing .env configuration in ${REPO_ROOT}. An initialized .env is required (Rule 13)."
@@ -97,6 +111,7 @@ show_help() {
   echo "  --help, -h            Show this help documentation"
   echo ""
   echo "Target Data Planes:"
+  echo "  - Agents Plane:    ${AGENTS_DIR}"
   echo "  - Memories Plane:  ${MEMORIES_DIR}"
   echo "  - Workspace Plane: ${WORKSPACE_DIR}"
   echo "  - Comms Plane:     ${COMMS_DIR}"
@@ -140,6 +155,7 @@ create_backup() {
   local archive_path="${BACKUP_DIR}/${archive_name}"
   local staging_dir
   staging_dir=$(mktemp -d "${TMPDIR:-/tmp}/brainsos_backup_XXXXXX")
+  _ACTIVE_TMP_DIR="${staging_dir}"
 
   log_info "Initializing brainsOS full data plane backup..."
   log_info "Packaging planes:"
@@ -157,29 +173,30 @@ create_backup() {
 
   # 0. Copy agents if present
   if [ -d "${AGENTS_DIR}" ]; then
-    cp -a "${AGENTS_DIR}/." "${staging_dir}/agents/" 2>/dev/null || true
+    cp -a "${AGENTS_DIR}/." "${staging_dir}/agents/" || log_warn "Partial warning while copying agents directory."
   fi
 
   # 1. Copy memories if present
   if [ -d "${MEMORIES_DIR}" ]; then
-    cp -a "${MEMORIES_DIR}/." "${staging_dir}/memories/" 2>/dev/null || true
+    cp -a "${MEMORIES_DIR}/." "${staging_dir}/memories/" || log_warn "Partial warning while copying memories directory."
   elif [ -d "${REPO_ROOT}/data/memories" ]; then
-    cp -a "${REPO_ROOT}/data/memories/." "${staging_dir}/memories/" 2>/dev/null || true
+    cp -a "${REPO_ROOT}/data/memories/." "${staging_dir}/memories/" || log_warn "Partial warning while copying legacy memories directory."
   fi
 
   # 2. Copy workspace if present
   if [ -d "${WORKSPACE_DIR}" ]; then
-    cp -a "${WORKSPACE_DIR}/." "${staging_dir}/workspace/" 2>/dev/null || true
+    cp -a "${WORKSPACE_DIR}/." "${staging_dir}/workspace/" || log_warn "Partial warning while copying workspace directory."
   elif [ -d "${REPO_ROOT}/data/workspace" ]; then
-    cp -a "${REPO_ROOT}/data/workspace/." "${staging_dir}/workspace/" 2>/dev/null || true
+    cp -a "${REPO_ROOT}/data/workspace/." "${staging_dir}/workspace/" || log_warn "Partial warning while copying legacy workspace directory."
   fi
 
   # 3. Copy comms if present
   if [ -d "${COMMS_DIR}" ]; then
-    cp -a "${COMMS_DIR}/." "${staging_dir}/comms/" 2>/dev/null || true
+    cp -a "${COMMS_DIR}/." "${staging_dir}/comms/" || log_warn "Partial warning while copying comms directory."
   fi
 
-  # 4. Logical database dumps for all running Postgres containers (Rule 6: credentials from container env)
+  # 4. Logical database dumps for all running Postgres containers (Rule 6: credentials from container env).
+  # Logical pg_dump avoids copying live binary pgdata files mid-transaction.
   local active_dbs=()
   for db_svc in litellm-db langfuse-db authentik-db sogo-db; do
     local cid
@@ -196,28 +213,34 @@ create_backup() {
           active_dbs+=("${db_svc}")
         else
           log_error "Failed to generate logical database dump for ${db_svc}."
-          rm -rf "${staging_dir}"
           exit 1
         fi
       fi
     fi
   done
 
-  # Write backup manifest
-  cat <<EOF > "${staging_dir}/manifest.json"
-{
-  "timestamp": "${timestamp}",
-  "created_at": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
-  "version": "2.0.0",
-  "planes": {
-    "agents": "${AGENTS_DIR}",
-    "memories": "${MEMORIES_DIR}",
-    "workspace": "${WORKSPACE_DIR}",
-    "comms": "${COMMS_DIR}",
-    "databases": [$(printf '"%s",' "${active_dbs[@]}" | sed 's/,$//')]
-  }
+  # Write backup manifest safely via python3 json.dumps (${active_dbs[@]+"..."} avoids empty-array crash under set -u).
+  python3 - "${staging_dir}/manifest.json" "${timestamp}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+    "${AGENTS_DIR}" "${MEMORIES_DIR}" "${WORKSPACE_DIR}" "${COMMS_DIR}" \
+    ${active_dbs[@]+"${active_dbs[@]}"} << 'PYEOF'
+import json, sys
+out_path, ts, created_at, agents, memories, workspace, comms = sys.argv[1:8]
+manifest = {
+    "timestamp": ts,
+    "created_at": created_at,
+    "version": "2.0.0",
+    "planes": {
+        "agents": agents,
+        "memories": memories,
+        "workspace": workspace,
+        "comms": comms,
+        "databases": sys.argv[8:],
+    },
 }
-EOF
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+PYEOF
 
   log_info "Compressing data planes into ${archive_name}..."
   tar -czf "${archive_path}" \
@@ -227,6 +250,7 @@ EOF
     -C "${staging_dir}" .
 
   rm -rf "${staging_dir}"
+  _ACTIVE_TMP_DIR=""
 
   local size
   size=$(du -h "${archive_path}" | cut -f1)
@@ -244,13 +268,18 @@ EOF
 # Prune Retention
 # ------------------------------------------------------------------------------
 prune_retention() {
+  if declare -F brainsos_prune_retention >/dev/null 2>&1; then
+    brainsos_prune_retention "${BACKUP_DIR}" "brainsos_data_*.tar.gz" "${MAX_BACKUPS}"
+    return 0
+  fi
   local total_backups
-  total_backups=$(find "${BACKUP_DIR}" -maxdepth 1 -name "brainsos_data_*.tar.gz" | wc -l | tr -d ' ')
+  total_backups=$(find "${BACKUP_DIR}" -maxdepth 1 -name "brainsos_data_*.tar.gz" -type f | wc -l | tr -d ' ')
 
   if [ "${total_backups}" -gt "${MAX_BACKUPS}" ]; then
     local excess=$((total_backups - MAX_BACKUPS))
     log_info "Pruning ${excess} oldest archive(s) to enforce retention limit of ${MAX_BACKUPS}..."
-    find "${BACKUP_DIR}" -maxdepth 1 -name "brainsos_data_*.tar.gz" -type f | sort | head -n "${excess}" | while read -r old_file; do
+    find "${BACKUP_DIR}" -maxdepth 1 -name "brainsos_data_*.tar.gz" -type f | sort | head -n "${excess}" | while IFS= read -r old_file; do
+      [ -n "${old_file}" ] || continue
       rm -f "${old_file}"
       log_info "  Pruned: $(basename "${old_file}")"
     done
@@ -297,30 +326,32 @@ restore_backup() {
   log_info "Unpacking archive into target data planes..."
   local extract_dir
   extract_dir=$(mktemp -d "${TMPDIR:-/tmp}/brainsos_restore_XXXXXX")
+  _ACTIVE_TMP_DIR="${extract_dir}"
+  # --no-same-owner prevents tar from assigning arbitrary UID/GID ownership from an external tarball.
   tar --no-same-owner -xzf "${archive_file}" -C "${extract_dir}"
 
   if [ -d "${extract_dir}/agents" ]; then
     mkdir -p "${AGENTS_DIR}"
-    cp -a "${extract_dir}/agents/." "${AGENTS_DIR}/" 2>/dev/null || true
+    cp -a "${extract_dir}/agents/." "${AGENTS_DIR}/" || log_warn "Partial warning restoring agents plane."
     log_success "Restored agents plane."
   fi
 
   if [ -d "${extract_dir}/memories" ]; then
     mkdir -p "${MEMORIES_DIR}"
-    cp -a "${extract_dir}/memories/." "${MEMORIES_DIR}/" 2>/dev/null || true
+    cp -a "${extract_dir}/memories/." "${MEMORIES_DIR}/" || log_warn "Partial warning restoring memories plane."
     log_success "Restored memories plane."
   fi
 
   if [ -d "${extract_dir}/workspace" ]; then
     mkdir -p "${WORKSPACE_DIR}"
-    cp -a "${extract_dir}/workspace/." "${WORKSPACE_DIR}/" 2>/dev/null || true
+    cp -a "${extract_dir}/workspace/." "${WORKSPACE_DIR}/" || log_warn "Partial warning restoring workspace plane."
     chmod 775 "${WORKSPACE_DIR}" || true
     log_success "Restored workspace plane."
   fi
 
   if [ -d "${extract_dir}/comms" ]; then
     mkdir -p "${COMMS_DIR}"
-    cp -a "${extract_dir}/comms/." "${COMMS_DIR}/" 2>/dev/null || true
+    cp -a "${extract_dir}/comms/." "${COMMS_DIR}/" || log_warn "Partial warning restoring comms plane."
     chmod 775 "${COMMS_DIR}" || true
     log_success "Restored communications plane."
   fi
@@ -332,7 +363,7 @@ restore_backup() {
         local db_svc
         db_svc="$(basename "${dump_file}" .sql)"
         log_info "Restoring logical database dump for ${db_svc}..."
-        
+
         # Stop dependent services before database restore
         case "${db_svc}" in
           litellm-db)
@@ -351,22 +382,27 @@ restore_backup() {
 
         # Ensure database container is up and ready
         docker compose up -d "${db_svc}" 2>/dev/null || true
+        local db_ready=false
         for _w in {1..30}; do
           if docker compose exec -T "${db_svc}" pg_isready >/dev/null 2>&1; then
+            db_ready=true
             break
           fi
           sleep 1
         done
+        if [ "${db_ready}" != true ]; then
+          log_error "Database service ${db_svc} did not become ready within 30s."
+          exit 1
+        fi
 
-        # Recreate public schema and stream dump into psql
+        # Recreate public schema and stream dump into psql inside a single transaction.
         if ! docker compose exec -T "${db_svc}" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "DROP SCHEMA IF EXISTS template CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;"'; then
-          log_error "Failed to reset schema for ${db_svc}."; rm -rf "${extract_dir}"; exit 1
+          log_error "Failed to reset schema for ${db_svc}."; exit 1
         fi
         if docker compose exec -T "${db_svc}" sh -c 'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB" --quiet' < "${dump_file}"; then
           log_success "Restored ${db_svc} from logical dump."
         else
           log_error "Failed to restore database for ${db_svc}."
-          rm -rf "${extract_dir}"
           exit 1
         fi
 
@@ -390,12 +426,13 @@ restore_backup() {
   elif [ -d "${extract_dir}/litellm_db" ]; then
     # Legacy flat database directory fallback
     mkdir -p "${DB_DIR}"
-    cp -a "${extract_dir}/litellm_db/." "${DB_DIR}/" 2>/dev/null || true
+    cp -a "${extract_dir}/litellm_db/." "${DB_DIR}/" || log_warn "Partial warning restoring legacy litellm_db."
     chmod 700 "${DB_DIR}" || true
     log_success "Restored legacy litellm_db files."
   fi
 
   rm -rf "${extract_dir}"
+  _ACTIVE_TMP_DIR=""
   log_success "brainsOS data planes successfully restored from ${archive_file}."
 }
 

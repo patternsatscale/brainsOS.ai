@@ -15,6 +15,8 @@ include:
 # ==============================================================================
 # Isolated Network Topology (L2: Virtualization & Isolation)
 # Standardized 5-Plane Taxonomy: brainsos-<plane>-net
+# Using 9 separate Linux bridge networks limits lateral movement: a compromised
+# ingress or sandbox container cannot directly connect to DBs or secret vaults.
 # ==============================================================================
 networks:
   # 1. Ingress network: connects Caddy to service ports and auth gates
@@ -113,7 +115,9 @@ networks:
           gateway: ${BRAINSOS_TELEMETRY_GATEWAY:-172.28.7.1}
           ip_range: ${BRAINSOS_TELEMETRY_IP_RANGE:-172.28.7.128/25}
 
-  # 6. Isolated ephemeral agent sandbox network (internal: true — zero direct WAN/LAN egress)
+  # 6. Isolated ephemeral agent sandbox network (`internal: true` removes default gateway
+  # routing at the Linux bridge layer so sandboxes have zero direct WAN/LAN egress and
+  # must route through `tool-egress-proxy` or `sandbox-gateway`).
   brainsos-sandbox-net:
     name: brainsos-sandbox-net
     driver: bridge
@@ -128,7 +132,8 @@ networks:
 
 # ==============================================================================
 # Ingress-Only Web Binding Override for tool-egress-proxy (mitmweb:8081)
-# Defined here so docker/compose/compose.agents.yml remains detached from brainsos-ingress-net
+# Defined here (rather than compose.agents.yml) so compose.agents.yml stays
+# standalone-auditable as detached from ingress while still letting Caddy route mitmweb.
 # ==============================================================================
 services:
   tool-egress-proxy:

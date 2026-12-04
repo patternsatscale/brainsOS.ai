@@ -5,33 +5,38 @@
 # for Langfuse distributed stack (Web, Worker, ClickHouse, Redis, MinIO, Postgres).
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
@@ -41,7 +46,7 @@ LANGFUSE_DIR="${REPO_ROOT}/docker/langfuse"
 LANGFUSE_ENV_FILE="${LANGFUSE_DIR}/.env"
 LANGFUSE_ENV_EXAMPLE="${LANGFUSE_DIR}/.env.example"
 
-# Load langfuse-specific .env if present for defaults
+# Load langfuse-specific .env first for defaults; root .env overrides below.
 if [ -f "${LANGFUSE_ENV_FILE}" ]; then
   set -a
   # shellcheck disable=SC1090
@@ -49,7 +54,7 @@ if [ -f "${LANGFUSE_ENV_FILE}" ]; then
   set +a
 fi
 
-# Load parent .env if present for project-level overrides (root .env is authoritative)
+# Load parent .env for project-level overrides (set -a exports to child processes).
 if [ -f .env ]; then
   set -a
   # shellcheck disable=SC1091
@@ -72,6 +77,92 @@ LANGFUSE_DB_DATA_DIR="${LANGFUSE_DB_DATA_DIR:-${EFFECTIVE_TELEMETRY_DIR}/postgre
 LANGFUSE_CLICKHOUSE_DATA_DIR="${LANGFUSE_CLICKHOUSE_DATA_DIR:-${EFFECTIVE_TELEMETRY_DIR}/clickhouse}"
 LANGFUSE_REDIS_DATA_DIR="${LANGFUSE_REDIS_DATA_DIR:-${EFFECTIVE_TELEMETRY_DIR}/redis}"
 LANGFUSE_MINIO_DATA_DIR="${LANGFUSE_MINIO_DATA_DIR:-${EFFECTIVE_TELEMETRY_DIR}/minio}"
+
+# Discover running Langfuse container by role (`db` or `web`) across legacy & current prefixes.
+find_langfuse_container() {
+  local role="$1"
+  docker ps --format '{{.Names}}' 2>/dev/null \
+    | grep -E "^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?${role}$" \
+    | head -n 1 || true
+}
+
+# Read a single key from an .env file cleanly (handles single quotes written by env-upsert.sh).
+read_env_key() {
+  local env_file="$1" key="$2"
+  [ -f "${env_file}" ] || return 0
+  python3 -c '
+import shlex, sys
+path, target = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == target:
+            v = v.strip()
+            try:
+                parts = shlex.split(v, posix=True)
+                print(parts[0] if len(parts) == 1 else v.strip("\"\x27"))
+            except ValueError:
+                print(v.strip("\"\x27"))
+            break
+' "${env_file}" "${key}" 2>/dev/null || true
+}
+
+# Atomically upsert KEY=VALUE pairs into LANGFUSE_ENV_FILE via env-upsert.sh (or
+# a 0600 mkstemp + os.replace fallback if env-upsert.sh is unavailable).
+upsert_langfuse_env() {
+  local helper="${REPO_ROOT}/scripts/control/env-upsert.sh"
+  if [ -x "${helper}" ]; then
+    "${helper}" --file "${LANGFUSE_ENV_FILE}" --section "Langfuse Stack Configuration (setup-langfuse.sh)" "$@" >/dev/null
+    return 0
+  fi
+  python3 - "${LANGFUSE_ENV_FILE}" "$@" << 'PYEOF'
+import os, re, sys, tempfile
+
+file_path = os.path.realpath(sys.argv[1])
+SAFE_RE = re.compile(r"^[A-Za-z0-9_./:@,+=%-]*$")
+updates = {}
+for item in sys.argv[2:]:
+    k, v = item.split("=", 1)
+    updates[k] = v if SAFE_RE.fullmatch(v) else ("'" + v.replace("'", "'\"'\"'") + "'")
+
+try:
+    with open(file_path, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+except FileNotFoundError:
+    lines = []
+
+seen = set()
+out = []
+for line in lines:
+    if not line.lstrip().startswith("#") and "=" in line:
+        k = line.split("=", 1)[0].strip()
+        if k in updates:
+            if k not in seen:
+                out.append(f"{k}={updates[k]}")
+                seen.add(k)
+            continue
+    out.append(line)
+for k, rendered in updates.items():
+    if k not in seen:
+        out.append(f"{k}={rendered}")
+
+env_dir = os.path.dirname(os.path.abspath(file_path))
+os.makedirs(env_dir, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".langfuse.env.", dir=env_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, file_path)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PYEOF
+}
 
 # Helper to run compose commands
 compose_cmd() {
@@ -102,11 +193,12 @@ setup_langfuse() {
   if [ ! -f "${LANGFUSE_ENV_FILE}" ]; then
     log_info "Creating ${LANGFUSE_ENV_FILE} from template..."
     if [ -f "${LANGFUSE_ENV_EXAMPLE}" ]; then
-      cp "${LANGFUSE_ENV_EXAMPLE}" "${LANGFUSE_ENV_FILE}"
+      (umask 077 && cp "${LANGFUSE_ENV_EXAMPLE}" "${LANGFUSE_ENV_FILE}")
     else
-      touch "${LANGFUSE_ENV_FILE}"
+      (umask 077 && touch "${LANGFUSE_ENV_FILE}")
     fi
   fi
+  chmod 600 "${LANGFUSE_ENV_FILE}"
 
   # Generate cryptographically secure keys (replacing empty or placeholder template values)
   log_info "Verifying secure cryptographic keys and auto-initialization credentials..."
@@ -161,67 +253,13 @@ setup_langfuse() {
   SEC_SECRET_KEY="${LANGFUSE_SECRET_KEY:-sk-lf-$(openssl rand -hex 16)}"
   SEC_OTEL_AUTH="Basic $(echo -n "${SEC_PUBLIC_KEY}:${SEC_SECRET_KEY}" | base64 | tr -d '\r\n')"
 
-  # Helper to set or update key-value in a file safely (pure python3 avoids regex/delimiter issues)
-  update_env_var() {
-    local key="$1"
-    local val="$2"
-    local file="$3"
-    python3 -c '
-import sys
-key, val, file_path = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    with open(file_path, "r") as f:
-        lines = f.readlines()
-except FileNotFoundError:
-    lines = []
-found = False
-new_lines = []
-for line in lines:
-    if line.startswith(f"{key}="):
-        new_lines.append(f"{key}={val}\n")
-        found = True
-    else:
-        new_lines.append(line)
-if not found:
-    new_lines.append(f"{key}={val}\n")
-with open(file_path, "w") as f:
-    f.writelines(new_lines)
-' "${key}" "${val}" "${file}"
-  }
-
-  # Write keys to Langfuse .env
-  update_env_var "NEXTAUTH_SECRET" "${SEC_NEXTAUTH}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "SALT" "${SEC_SALT}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "ENCRYPTION_KEY" "${SEC_ENCRYPT}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_DB_PASSWORD" "${SEC_DB_PASS}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "REDIS_AUTH" "${SEC_REDIS}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "MINIO_ROOT_PASSWORD" "${SEC_MINIO}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "CLICKHOUSE_USER" "${CLICKHOUSE_USER:-clickhouse}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "CLICKHOUSE_PASSWORD" "${SEC_CLICKHOUSE}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_PUBLIC_KEY" "${SEC_PUBLIC_KEY}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_SECRET_KEY" "${SEC_SECRET_KEY}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_ORG_ID" "${LANGFUSE_INIT_ORG_ID:-brainsos}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_ORG_NAME" "\"${LANGFUSE_INIT_ORG_NAME:-brainsOS}\"" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_PROJECT_ID" "${LANGFUSE_INIT_PROJECT_ID:-brainsos}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_PROJECT_NAME" "\"${LANGFUSE_INIT_PROJECT_NAME:-brainsOS Fleet}\"" "${LANGFUSE_ENV_FILE}"
-  chmod 600 "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_PROJECT_PUBLIC_KEY" "${SEC_PUBLIC_KEY}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_PROJECT_SECRET_KEY" "${SEC_SECRET_KEY}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_DB_DATA_DIR" "${LANGFUSE_DB_DATA_DIR}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_CLICKHOUSE_DATA_DIR" "${LANGFUSE_CLICKHOUSE_DATA_DIR}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_REDIS_DATA_DIR" "${LANGFUSE_REDIS_DATA_DIR}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_MINIO_DATA_DIR" "${LANGFUSE_MINIO_DATA_DIR}" "${LANGFUSE_ENV_FILE}"
-  # Read user parameters strictly from root .env as the SOURCE OF TRUTH (root .env is NEVER modified)
+  # Read user parameters strictly from root .env as the SOURCE OF TRUTH (root .env is NEVER modified).
   if [ -f "${REPO_ROOT}/.env" ]; then
-    _ROOT_EMAIL=$(grep '^LANGFUSE_INIT_USER_EMAIL=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
-    _ROOT_NAME=$(grep '^LANGFUSE_INIT_USER_NAME=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
-    _ROOT_PASS=$(grep '^LANGFUSE_INIT_USER_PASSWORD=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
-    if [ -z "${_ROOT_PASS}" ]; then
-      _ROOT_PASS=$(grep '^BRAINSOS_ADMIN_PASSWORD=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
-    fi
-    if [ -z "${_ROOT_EMAIL}" ]; then
-      _ROOT_EMAIL=$(grep '^BRAINSOS_ADMIN_EMAIL=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
-    fi
+    _ROOT_EMAIL="$(read_env_key "${REPO_ROOT}/.env" "LANGFUSE_INIT_USER_EMAIL")"
+    _ROOT_NAME="$(read_env_key "${REPO_ROOT}/.env" "LANGFUSE_INIT_USER_NAME")"
+    _ROOT_PASS="$(read_env_key "${REPO_ROOT}/.env" "LANGFUSE_INIT_USER_PASSWORD")"
+    [ -z "${_ROOT_PASS}" ] && _ROOT_PASS="${BRAINSOS_ADMIN_PASSWORD:-}"
+    [ -z "${_ROOT_EMAIL}" ] && _ROOT_EMAIL="${BRAINSOS_ADMIN_EMAIL:-}"
     [ -n "${_ROOT_EMAIL}" ] && LANGFUSE_INIT_USER_EMAIL="${_ROOT_EMAIL}"
     [ -n "${_ROOT_NAME}" ] && LANGFUSE_INIT_USER_NAME="${_ROOT_NAME}"
     [ -n "${_ROOT_PASS}" ] && LANGFUSE_INIT_USER_PASSWORD="${_ROOT_PASS}"
@@ -234,36 +272,63 @@ with open(file_path, "w") as f:
     LANGFUSE_INIT_USER_PASSWORD="$(openssl rand -hex 16)"
   fi
 
-  # Propagate to container-specific env file (docker/langfuse/.env)
-  update_env_var "LANGFUSE_INIT_USER_EMAIL" "${LANGFUSE_INIT_USER_EMAIL}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_USER_NAME" "\"${LANGFUSE_INIT_USER_NAME}\"" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_INIT_USER_PASSWORD" "${LANGFUSE_INIT_USER_PASSWORD}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "LANGFUSE_MIGRATION_V4_WRITE_MODE" "${LANGFUSE_MIGRATION_V4_WRITE_MODE:-dual}" "${LANGFUSE_ENV_FILE}"
-
   # Native Authentik OIDC Single Sign-On & Ingress Callback URL
   DOMAIN="${BRAINSOS_DOMAIN:-local.brainsos.ai}"
   if [ -z "${NEXTAUTH_URL:-}" ] || [[ "${NEXTAUTH_URL}" == *"localhost"* ]]; then
     NEXTAUTH_URL="https://${DOMAIN}"
   fi
   AUTH_CUSTOM_ISSUER="${AUTH_LANGFUSE_ISSUER:-https://${DOMAIN}/application/o/langfuse}"
-  update_env_var "NEXTAUTH_URL" "${NEXTAUTH_URL}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "AUTH_CUSTOM_CLIENT_ID" "${AUTH_LANGFUSE_CLIENT_ID:-langfuse-trace}" "${LANGFUSE_ENV_FILE}"
+  local custom_client_secret=""
   if ! _is_lf_placeholder "${AUTH_LANGFUSE_CLIENT_SECRET:-}"; then
-    update_env_var "AUTH_CUSTOM_CLIENT_SECRET" "${AUTH_LANGFUSE_CLIENT_SECRET}" "${LANGFUSE_ENV_FILE}"
-  elif _is_lf_placeholder "${AUTH_CUSTOM_CLIENT_SECRET:-}"; then
-    update_env_var "AUTH_CUSTOM_CLIENT_SECRET" "$(openssl rand -hex 24)" "${LANGFUSE_ENV_FILE}"
+    custom_client_secret="${AUTH_LANGFUSE_CLIENT_SECRET}"
+  elif ! _is_lf_placeholder "${AUTH_CUSTOM_CLIENT_SECRET:-}"; then
+    custom_client_secret="${AUTH_CUSTOM_CLIENT_SECRET}"
+  else
+    custom_client_secret="$(openssl rand -hex 24)"
   fi
-  update_env_var "AUTH_CUSTOM_ISSUER" "${AUTH_CUSTOM_ISSUER}" "${LANGFUSE_ENV_FILE}"
-  update_env_var "AUTH_CUSTOM_NAME" "\"brainsOS SSO\"" "${LANGFUSE_ENV_FILE}"
-  update_env_var "AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING" "false" "${LANGFUSE_ENV_FILE}"
-  update_env_var "AUTH_CUSTOM_FETCH_USERINFO" "true" "${LANGFUSE_ENV_FILE}"
-  update_env_var "AUTH_DISABLE_USERNAME_PASSWORD" "true" "${LANGFUSE_ENV_FILE}"
-  update_env_var "BRAINSOS_DOMAIN" "${DOMAIN}" "${LANGFUSE_ENV_FILE}"
-  chmod 600 "${LANGFUSE_ENV_FILE}" 2>/dev/null || true
+
+  # Standalone dev Compose defaults AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING=false (stricter
+  # than compose.telemetry.yml:44, which enables linking for pre-seeded appliance admin
+  # break-glass continuity per #419).
+  upsert_langfuse_env \
+    "NEXTAUTH_SECRET=${SEC_NEXTAUTH}" \
+    "SALT=${SEC_SALT}" \
+    "ENCRYPTION_KEY=${SEC_ENCRYPT}" \
+    "LANGFUSE_DB_PASSWORD=${SEC_DB_PASS}" \
+    "REDIS_AUTH=${SEC_REDIS}" \
+    "MINIO_ROOT_PASSWORD=${SEC_MINIO}" \
+    "CLICKHOUSE_USER=${CLICKHOUSE_USER:-clickhouse}" \
+    "CLICKHOUSE_PASSWORD=${SEC_CLICKHOUSE}" \
+    "LANGFUSE_PUBLIC_KEY=${SEC_PUBLIC_KEY}" \
+    "LANGFUSE_SECRET_KEY=${SEC_SECRET_KEY}" \
+    "LANGFUSE_INIT_ORG_ID=${LANGFUSE_INIT_ORG_ID:-brainsos}" \
+    "LANGFUSE_INIT_ORG_NAME=${LANGFUSE_INIT_ORG_NAME:-brainsOS}" \
+    "LANGFUSE_INIT_PROJECT_ID=${LANGFUSE_INIT_PROJECT_ID:-brainsos}" \
+    "LANGFUSE_INIT_PROJECT_NAME=${LANGFUSE_INIT_PROJECT_NAME:-brainsOS Fleet}" \
+    "LANGFUSE_INIT_PROJECT_PUBLIC_KEY=${SEC_PUBLIC_KEY}" \
+    "LANGFUSE_INIT_PROJECT_SECRET_KEY=${SEC_SECRET_KEY}" \
+    "LANGFUSE_DB_DATA_DIR=${LANGFUSE_DB_DATA_DIR}" \
+    "LANGFUSE_CLICKHOUSE_DATA_DIR=${LANGFUSE_CLICKHOUSE_DATA_DIR}" \
+    "LANGFUSE_REDIS_DATA_DIR=${LANGFUSE_REDIS_DATA_DIR}" \
+    "LANGFUSE_MINIO_DATA_DIR=${LANGFUSE_MINIO_DATA_DIR}" \
+    "LANGFUSE_INIT_USER_EMAIL=${LANGFUSE_INIT_USER_EMAIL}" \
+    "LANGFUSE_INIT_USER_NAME=${LANGFUSE_INIT_USER_NAME}" \
+    "LANGFUSE_INIT_USER_PASSWORD=${LANGFUSE_INIT_USER_PASSWORD}" \
+    "LANGFUSE_MIGRATION_V4_WRITE_MODE=${LANGFUSE_MIGRATION_V4_WRITE_MODE:-dual}" \
+    "NEXTAUTH_URL=${NEXTAUTH_URL}" \
+    "AUTH_CUSTOM_CLIENT_ID=${AUTH_LANGFUSE_CLIENT_ID:-langfuse-trace}" \
+    "AUTH_CUSTOM_CLIENT_SECRET=${custom_client_secret}" \
+    "AUTH_CUSTOM_ISSUER=${AUTH_CUSTOM_ISSUER}" \
+    "AUTH_CUSTOM_NAME=brainsOS SSO" \
+    "AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING=false" \
+    "AUTH_CUSTOM_FETCH_USERINFO=true" \
+    "AUTH_DISABLE_USERNAME_PASSWORD=true" \
+    "BRAINSOS_DOMAIN=${DOMAIN}"
+  chmod 600 "${LANGFUSE_ENV_FILE}"
 
   # Synchronize database role password if DB container is already running
   local lf_db_c
-  lf_db_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?db$' | head -n 1 || true)"
+  lf_db_c="$(find_langfuse_container db)"
   if [ -n "${lf_db_c}" ]; then
     docker exec -i "${lf_db_c}" psql -U "${LANGFUSE_DB_USER:-langfuse}" -d "${LANGFUSE_DB_NAME:-langfuse}" \
       -v lf_user="${LANGFUSE_DB_USER:-langfuse}" -v lf_pass="${SEC_DB_PASS}" <<'EOSQL' >/dev/null 2>&1 || true
@@ -285,8 +350,8 @@ EOSQL
 # ------------------------------------------------------------------------------
 sync_user_password() {
   local lf_web_c lf_db_c
-  lf_web_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?web$' | head -n 1 || true)"
-  lf_db_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?db$' | head -n 1 || true)"
+  lf_web_c="$(find_langfuse_container web)"
+  lf_db_c="$(find_langfuse_container db)"
   if [ -n "${lf_db_c}" ]; then
     # Wait up to 30s for Prisma schema tables ('organizations', 'projects', 'users') to exist in langfuse-db
     local schema_ready=false
@@ -497,14 +562,14 @@ EOSQL
 # ------------------------------------------------------------------------------
 sync_llm_connection() {
   local lf_web_c lf_db_c
-  lf_web_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?web$' | head -n 1 || true)"
-  lf_db_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?db$' | head -n 1 || true)"
+  lf_web_c="$(find_langfuse_container web)"
+  lf_db_c="$(find_langfuse_container db)"
   if [ -n "${lf_web_c}" ] && [ -n "${lf_db_c}" ]; then
     log_info "Synchronizing preconfigured LLM & Agent connections in Langfuse project 'brainsos'..."
     local litellm_key="${LITELLM_MASTER_KEY:-}"
     if [ -f "${REPO_ROOT}/.env" ]; then
       local _k
-      _k=$(grep '^LITELLM_MASTER_KEY=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
+      _k="$(read_env_key "${REPO_ROOT}/.env" "LITELLM_MASTER_KEY")"
       [ -n "${_k}" ] && litellm_key="${_k}"
     fi
     if [ -z "${litellm_key}" ]; then
@@ -515,8 +580,8 @@ sync_llm_connection() {
     local agent_key="${API_SERVER_KEY:-${RUNNER_AUTH_TOKEN:-}}"
     if [ -f "${REPO_ROOT}/.env" ]; then
       local _ak
-      _ak=$(grep '^API_SERVER_KEY=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
-      [ -z "${_ak}" ] && _ak=$(grep '^RUNNER_AUTH_TOKEN=' "${REPO_ROOT}/.env" 2>/dev/null | cut -d= -f2- | tr -d '\"' || true)
+      _ak="$(read_env_key "${REPO_ROOT}/.env" "API_SERVER_KEY")"
+      [ -z "${_ak}" ] && _ak="$(read_env_key "${REPO_ROOT}/.env" "RUNNER_AUTH_TOKEN")"
       [ -n "${_ak}" ] && agent_key="${_ak}"
     fi
 
@@ -552,9 +617,19 @@ EOF
     )"
     [ -n "${agents_json}" ] || agents_json="[]"
 
-    docker exec -i "${lf_web_c}" node -e "
+    local prisma_err=""
+    if ! prisma_err="$(docker exec -i "${lf_web_c}" node -e "
+      const fs = require('fs');
       const crypto = require('crypto');
-      const { PrismaClient } = require('/app/node_modules/.pnpm/@prisma+client@6.19.3_@typescript+typescript6@6.0.2_prisma@6.19.3_@typescript+typescript6@6.0.2_magicast@0.5.2_/node_modules/@prisma/client');
+      let PrismaClient;
+      try {
+        ({ PrismaClient } = require('@prisma/client'));
+      } catch (_) {
+        const pnpmDir = '/app/node_modules/.pnpm';
+        const match = fs.readdirSync(pnpmDir).find(d => d.startsWith('@prisma+client@'));
+        if (!match) throw new Error('Could not locate @prisma/client under ' + pnpmDir);
+        ({ PrismaClient } = require(pnpmDir + '/' + match + '/node_modules/@prisma/client'));
+      }
       const prisma = new PrismaClient();
 
       const keyHex = process.env.ENCRYPTION_KEY;
@@ -663,8 +738,10 @@ EOF
         }
       }
 
-      main().catch(e => { console.error('Error syncing LLM connection:', e.message); });
-    " "${litellm_key}" "${agent_key}" "${agents_json}" >/dev/null 2>&1 || true
+      main().catch(e => { console.error('Error syncing LLM connection:', e.message); process.exitCode = 1; });
+    " "${litellm_key}" "${agent_key}" "${agents_json}" 2>&1)"; then
+      log_warn "Langfuse LLM connection sync warning: ${prisma_err:-unknown Prisma error}"
+    fi
     local agent_names
     agent_names=$(echo "${agents_json}" | python3 -c "import json, sys; print(', '.join([a['id'] for a in json.load(sys.stdin)]))" 2>/dev/null || echo "fleet agents")
     log_success "LLM & Agent connections synchronized in Langfuse (LiteLLM: proxy.brainsos.local, agents: ${agent_names})."
@@ -680,7 +757,7 @@ seed_initial_session() {
     return 0
   fi
   local lf_web_c
-  lf_web_c="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^brainsos-(telemetry-langfuse-|telemetry-|langfuse-)?web$' | head -n 1 || true)"
+  lf_web_c="$(find_langfuse_container web)"
   if [ -z "${lf_web_c}" ]; then
     return 0
   fi
@@ -799,7 +876,7 @@ start_langfuse() {
 
   log_info "Waiting for Langfuse web service to report healthy on http://localhost:${LANGFUSE_PORT}..."
   READY=false
-  for i in {1..90}; do
+  for _ in {1..90}; do
     STATUS_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${LANGFUSE_PORT}/api/public/health" || echo "000")
     if [ "${STATUS_CODE}" = "200" ]; then
       READY=true
@@ -863,6 +940,10 @@ logs_langfuse() {
 # Action: Keys / Creds Display & Generator
 # ------------------------------------------------------------------------------
 generate_keys_helper() {
+  local reveal_keys=false
+  if [ "${1:-}" = "--reveal" ]; then
+    reveal_keys=true
+  fi
   echo -e "${BLUE}${BOLD}==============================================================================${NC}"
   echo -e "${BLUE}${BOLD}brainsOS: Langfuse API Key & Telemetry Header Helper${NC}"
   echo -e "${BLUE}${BOLD}==============================================================================${NC}"
@@ -870,8 +951,15 @@ generate_keys_helper() {
     echo "Currently active credentials:"
     echo "  LANGFUSE_HOST=http://langfuse.brainsos.local:${LANGFUSE_PORT}"
     echo "  LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}"
-    echo "  LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}"
-    echo "  LANGFUSE_OTEL_AUTH=${LANGFUSE_OTEL_AUTH:-Basic $(echo -n "${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}" | base64 | tr -d '\r\n')}"
+    # Rule 5: mask secret keys and Basic auth headers unless --reveal is explicitly passed.
+    if [ "${reveal_keys}" = true ]; then
+      echo "  LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}"
+      echo "  LANGFUSE_OTEL_AUTH=${LANGFUSE_OTEL_AUTH:-Basic $(echo -n "${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}" | base64 | tr -d '\r\n')}"
+    else
+      local sec_tail="${LANGFUSE_SECRET_KEY: -4}"
+      echo "  LANGFUSE_SECRET_KEY=sk-lf-...${sec_tail}  (pass --reveal to display)"
+      echo "  LANGFUSE_OTEL_AUTH=[REDACTED — pass --reveal to display]"
+    fi
     echo ""
   fi
 }
@@ -899,13 +987,14 @@ case "${1:-status}" in
     logs_langfuse "$@"
     ;;
   keys|creds)
-    generate_keys_helper
+    shift || true
+    generate_keys_helper "${1:-}"
     ;;
   sync-password|sync)
     setup_langfuse
     ;;
   *)
-    echo "Usage: $0 {setup|start|stop|restart|status|logs|keys|sync-password}"
+    echo "Usage: $0 {setup|start|stop|restart|status|logs|keys [--reveal]|sync-password}"
     exit 1
     ;;
 esac

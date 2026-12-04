@@ -8,34 +8,31 @@
 
 set -euo pipefail
 
-# Terminal colors & styling
-BOLD="\033[1m"
-GREEN="\033[0;32m"
-BLUE="\033[0;34m"
-YELLOW="\033[1;33m"
-RED="\033[0;31m"
-CYAN="\033[0;36m"
-MAGENTA="\033[0;35m"
-DIM="\033[2m"
-NC="\033[0m"
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
+# Visual styling & logging (sourced from scripts/lib/common.sh with standalone inline fallback)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  BOLD="\033[1m"
+  RED="\033[0;31m"
+  NC="\033[0m"
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
@@ -206,17 +203,12 @@ def mask(val):
         return "******"
     return val[:3] + "..." + val[-3:]
 
-W_NAME = 28
-W_URL = 34
-W_LOCAL = 26
-W_AUTH = 36
-
 BOLD = "\033[1m"
 CYAN = "\033[0;36m"
 GREEN = "\033[0;32m"
 BLUE = "\033[0;34m"
 YELLOW = "\033[1;33m"
-MAGENTA = "\033[0;35m"
+RED = "\033[0;31m"
 DIM = "\033[2m"
 NC = "\033[0m"
 
@@ -224,7 +216,7 @@ tls_mode = env.get("BRAINSOS_TLS_MODE", "internal")
 
 def get_certificate_info(target_domain, port=443):
     try:
-        import ssl, socket, subprocess
+        import ssl, socket
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -312,6 +304,7 @@ else:
     if langfuse_active:
         print_row("Langfuse Observability", f"https://langfuse.{domain}/", f"http://localhost:{langfuse_port}", "SSO Authentik (forward-auth)")
     print_row("Tool Egress Proxy (mitm)", f"https://{domain}/efw/", f"http://localhost:{egress_port}", "SSO Authentik (forward-auth)")
+    # compose.agents.yml maps host 127.0.0.1:${HERMES_RUNNER_WEB_PORT:-8787} -> container port 9119.
     print_row("Hermes Runner WebUI", f"https://{domain}/runner/", "http://localhost:8787", "SSO Authentik (forward-auth)")
     print_row("NVIDIA DGX Telemetry", f"https://{domain}/dgx/", "http://localhost:11001", "(system metrics)")
 
@@ -370,7 +363,7 @@ try:
             parts = line_s.split()
             if len(parts) >= 2:
                 ip = parts[0]
-                if ip in ("127.0.0.1", "127.0.0.01", "::1"):
+                if ip in ("127.0.0.1", "::1"):
                     for host in parts[1:]:
                         existing_resolved.add(host.lower())
 except Exception as e:
@@ -438,7 +431,7 @@ try:
             subprocess.run(["sudo", "chmod", "0644", "/etc/hosts"], check=False)
             print(f"{GREEN}[SUCCESS] Successfully updated /etc/hosts with brainsOS service domains!{NC}")
         else:
-            print(f"{RED}[WARN] Could not update /etc/hosts automatically.{NC}")
+            print(f"{YELLOW}[WARN] Could not update /etc/hosts automatically.{NC}")
             print("Run the following command manually:")
             print(f'  echo "{hosts_line}" | sudo tee -a /etc/hosts\n')
     else:

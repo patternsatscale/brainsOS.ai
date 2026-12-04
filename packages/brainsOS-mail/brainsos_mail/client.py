@@ -16,7 +16,7 @@ import socket
 import subprocess
 import time
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
+from email.utils import formatdate, make_msgid, parseaddr
 from typing import Any
 
 logger = logging.getLogger("brainsos_mail.client")
@@ -45,9 +45,48 @@ def _resolve_mail_container_ip() -> str | None:
                 ip = proc.stdout.strip().split()[0]
                 if ip:
                     return ip
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Docker inspect skipped for %s: %s", name, exc)
             continue
     return None
+
+
+def _resolve_mail_endpoint(
+    explicit_host: str | None,
+    port_env: str,
+    loopback_port_env: str,
+    default_loopback_port: int,
+    container_port: int,
+) -> tuple[str, int]:
+    """Resolve SMTP or IMAP (host, port) via 3-tier discovery:
+
+    1. Explicit host override -> container_port.
+    2. Docker internal DNS ('mail-server') -> container_port.
+    3. Host loopback port -> container bridge IP -> loopback fallback.
+    """
+    if explicit_host:
+        host = explicit_host
+        default_port = str(container_port)
+    else:
+        try:
+            socket.gethostbyname("mail-server")
+            host = "mail-server"
+            default_port = str(container_port)
+        except (socket.gaierror, OSError):
+            loopback_port = int(os.getenv(loopback_port_env, str(default_loopback_port)))
+            if _is_tcp_reachable("127.0.0.1", loopback_port):
+                host = "127.0.0.1"
+                default_port = str(loopback_port)
+            else:
+                container_ip = _resolve_mail_container_ip()
+                if container_ip:
+                    host = container_ip
+                    default_port = str(container_port)
+                else:
+                    host = "127.0.0.1"
+                    default_port = str(loopback_port)
+
+    return host, int(os.getenv(port_env, default_port))
 
 
 def _format_msg_id(val: str) -> str:
@@ -62,12 +101,17 @@ def _format_msg_id(val: str) -> str:
 
 def _escape_imap_search_term(val: str) -> str:
     """Strip CR/LF/NUL and escape backslashes then double quotes for IMAP SEARCH."""
+    # Prevents IMAP command injection: without stripping CR/LF and escaping quotes
+    # (backslash first so escaped quotes aren't double-escaped), untrusted input
+    # could break out of "..." and inject commands like '\r\nLOGOUT' or 'OR ALL'.
     cleaned = re.sub(r"[\r\n\x00]", "", str(val))
     return cleaned.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _sanitize_imap_mailbox(folder: str) -> str:
     """Strip CR/LF/NUL from IMAP mailbox name and quote if it contains spaces."""
+    # Rejects control characters that could split an IMAP SELECT/APPEND line into
+    # a second injected protocol command.
     cleaned = re.sub(r"[\r\n\x00]", "", str(folder)).strip()
     if not cleaned:
         raise ValueError("IMAP folder name must not be empty")
@@ -75,6 +119,35 @@ def _sanitize_imap_mailbox(folder: str) -> str:
         escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return cleaned
+
+
+def _parse_imap_message(raw_email: bytes | bytearray, seq_num: str) -> dict[str, Any]:
+    """Decode raw RFC 822 bytes into the standard 9-field message summary dictionary."""
+    msg = email.message_from_bytes(raw_email)
+    body = ""
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain":
+                payload = part.get_payload(decode=True)
+                if isinstance(payload, bytes):
+                    body = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                break
+    else:
+        payload = msg.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            body = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+
+    return {
+        "seq_num": seq_num,
+        "message_id": msg.get("Message-ID", ""),
+        "from": msg.get("From", ""),
+        "to": msg.get("To", ""),
+        "subject": msg.get("Subject", ""),
+        "date": msg.get("Date", ""),
+        "in_reply_to": msg.get("In-Reply-To", ""),
+        "references": msg.get("References", ""),
+        "body": body.strip(),
+    }
 
 
 class BrainsOSMailClient:
@@ -99,53 +172,20 @@ class BrainsOSMailClient:
     @classmethod
     def from_env(cls) -> BrainsOSMailClient:
         """Initialize client from container or host environment variables."""
-        smtp_host = os.getenv("BRAINSOS_MAIL_SMTP_HOST", os.getenv("MAIL_SERVER_HOST"))
-        imap_host = os.getenv("BRAINSOS_MAIL_IMAP_HOST", os.getenv("MAIL_SERVER_HOST"))
-
-        if not smtp_host:
-            try:
-                socket.gethostbyname("mail-server")
-                smtp_host = "mail-server"
-                default_smtp_port = "25"
-            except (socket.gaierror, OSError):
-                loopback_smtp = int(os.getenv("MAIL_SMTP_PORT", "10025"))
-                if _is_tcp_reachable("127.0.0.1", loopback_smtp):
-                    smtp_host = "127.0.0.1"
-                    default_smtp_port = str(loopback_smtp)
-                else:
-                    container_ip = _resolve_mail_container_ip()
-                    if container_ip:
-                        smtp_host = container_ip
-                        default_smtp_port = "25"
-                    else:
-                        smtp_host = "127.0.0.1"
-                        default_smtp_port = str(loopback_smtp)
-        else:
-            default_smtp_port = "25"
-
-        if not imap_host:
-            try:
-                socket.gethostbyname("mail-server")
-                imap_host = "mail-server"
-                default_imap_port = "143"
-            except (socket.gaierror, OSError):
-                loopback_imap = int(os.getenv("MAIL_IMAP_PORT", "10143"))
-                if _is_tcp_reachable("127.0.0.1", loopback_imap):
-                    imap_host = "127.0.0.1"
-                    default_imap_port = str(loopback_imap)
-                else:
-                    container_ip = _resolve_mail_container_ip()
-                    if container_ip:
-                        imap_host = container_ip
-                        default_imap_port = "143"
-                    else:
-                        imap_host = "127.0.0.1"
-                        default_imap_port = str(loopback_imap)
-        else:
-            default_imap_port = "143"
-
-        smtp_port = int(os.getenv("BRAINSOS_MAIL_SMTP_PORT", default_smtp_port))
-        imap_port = int(os.getenv("BRAINSOS_MAIL_IMAP_PORT", default_imap_port))
+        smtp_host, smtp_port = _resolve_mail_endpoint(
+            explicit_host=os.getenv("BRAINSOS_MAIL_SMTP_HOST", os.getenv("MAIL_SERVER_HOST")),
+            port_env="BRAINSOS_MAIL_SMTP_PORT",
+            loopback_port_env="MAIL_SMTP_PORT",
+            default_loopback_port=10025,
+            container_port=25,
+        )
+        imap_host, imap_port = _resolve_mail_endpoint(
+            explicit_host=os.getenv("BRAINSOS_MAIL_IMAP_HOST", os.getenv("MAIL_SERVER_HOST")),
+            port_env="BRAINSOS_MAIL_IMAP_PORT",
+            loopback_port_env="MAIL_IMAP_PORT",
+            default_loopback_port=10143,
+            container_port=143,
+        )
 
         return cls(
             smtp_host=smtp_host,
@@ -246,6 +286,24 @@ class BrainsOSMailClient:
             logger.error("Failed to send email via Amazon SES: %s", e)
             raise
 
+    def _require_imap_credentials(self) -> tuple[str, str]:
+        """Ensure IMAP username and password are configured before connecting."""
+        if not self.username or not self.password:
+            raise ValueError("IMAP operations require username and password")
+        return self.username, self.password
+
+    def _send_via_smtp(self, msg: EmailMessage) -> None:
+        """Deliver an EmailMessage through the configured Postfix/SMTP relay."""
+        with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
+            if self.username and self.password:
+                try:
+                    server.login(self.username, self.password)
+                except smtplib.SMTPException as exc:
+                    # Trusted internal Postfix relays on brainsos-mail-net may accept
+                    # messages without SASL AUTH when relaying locally.
+                    logger.debug("SMTP login skipped (%s); attempting unauthenticated local relay", exc)
+            server.send_message(msg)
+
     def send_mail(
         self,
         to: str,
@@ -274,8 +332,8 @@ class BrainsOSMailClient:
         msg["From"] = sender
         msg["To"] = to
 
-        # Threading header injection:
-        # Subject: Re: <inbound.subject> avoiding duplicate Re: Re: prefixes
+        # RFC 5322 threading headers: normalize 'Re:' prefix so long chains stay readable,
+        # and append in_reply_to to References so mail clients group the full thread.
         clean_subj = subject.strip()
         if in_reply_to:
             raw_subj = re.sub(r"^(re:\s*)+", "", clean_subj, flags=re.IGNORECASE).strip()
@@ -306,10 +364,8 @@ class BrainsOSMailClient:
             msg.add_alternative(html_body, subtype="html")
 
         # Step 1: Outbound Dispatch
-        # Route external destinations (e.g. @gmail.com) through Amazon SES.
-        # Route internal domains (*.local, localhost, BRAINSOS_DOMAIN, BRAINSOS_MAIL_DOMAIN) through local Postfix SMTP.
-        from email.utils import parseaddr
-
+        # Internal domains (*.local, localhost, configured appliance domain) route via local
+        # Postfix SMTP; external domains route via Amazon SES (with optional SMTP fallback).
         _, clean_to = parseaddr(to)
         effective_to = (clean_to or to).strip()
         _, clean_sender = parseaddr(sender)
@@ -333,25 +389,14 @@ class BrainsOSMailClient:
             except Exception as e:
                 logger.warning("SES outbound dispatch failed (%s), evaluating fallback...", e)
                 if os.getenv("BRAINSOS_MAIL_ALLOW_FALLBACK", "true").lower() == "true":
-                    with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
-                        if self.username and self.password:
-                            try:
-                                server.login(self.username, self.password)
-                            except Exception:
-                                pass
-                        server.send_message(msg)
+                    self._send_via_smtp(msg)
                 else:
                     raise
         else:
-            with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
-                if self.username and self.password:
-                    try:
-                        server.login(self.username, self.password)
-                    except Exception:
-                        pass
-                server.send_message(msg)
+            self._send_via_smtp(msg)
 
-        # Step 2: IMAP Synchronization (Dual-Dispatch to Sent folder)
+        # Step 2: Dual-dispatch IMAP synchronization appends outbound mail to Sent so
+        # agents and webmail users share a consistent conversation history.
         if sync_imap and self.username and self.password:
             self.sync_to_sent_folder(msg, sent_folder=sent_folder)
 
@@ -364,13 +409,11 @@ class BrainsOSMailClient:
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         """Fetch messages matching criteria from the specified IMAP folder."""
-        if not self.username or not self.password:
-            raise ValueError("IMAP operations require username and password")
-
+        username, password = self._require_imap_credentials()
         results: list[dict[str, Any]] = []
 
         with imaplib.IMAP4(self.imap_host, self.imap_port) as imap:
-            imap.login(self.username, self.password)
+            imap.login(username, password)
 
             mailbox = _sanitize_imap_mailbox(folder)
             status, _ = imap.select(mailbox)
@@ -392,34 +435,7 @@ class BrainsOSMailClient:
                 raw_email = data[0][1]
                 if not isinstance(raw_email, (bytes, bytearray)):
                     continue
-                msg = email.message_from_bytes(raw_email)
-
-                body = ""
-                if msg.is_multipart():
-                    for part in msg.walk():
-                        if part.get_content_type() == "text/plain":
-                            payload = part.get_payload(decode=True)
-                            if isinstance(payload, bytes):
-                                body = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                            break
-                else:
-                    payload = msg.get_payload(decode=True)
-                    if isinstance(payload, bytes):
-                        body = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
-
-                results.append(
-                    {
-                        "seq_num": seq_str,
-                        "message_id": msg.get("Message-ID", ""),
-                        "from": msg.get("From", ""),
-                        "to": msg.get("To", ""),
-                        "subject": msg.get("Subject", ""),
-                        "date": msg.get("Date", ""),
-                        "in_reply_to": msg.get("In-Reply-To", ""),
-                        "references": msg.get("References", ""),
-                        "body": body.strip(),
-                    }
-                )
+                results.append(_parse_imap_message(raw_email, seq_str))
 
         return results
 
@@ -469,11 +485,10 @@ class BrainsOSMailClient:
 
     def list_folders(self) -> list[str]:
         """List all visible IMAP folders for the authenticated user."""
-        if not self.username or not self.password:
-            raise ValueError("IMAP operations require username and password")
+        username, password = self._require_imap_credentials()
 
         with imaplib.IMAP4(self.imap_host, self.imap_port) as imap:
-            imap.login(self.username, self.password)
+            imap.login(username, password)
             status, folders = imap.list()
             if status != "OK" or not folders:
                 return []
@@ -492,8 +507,7 @@ class BrainsOSMailClient:
         folder: str = "INBOX",
     ) -> dict[str, Any] | None:
         """Fetch and return a single message by Message-ID or IMAP sequence number."""
-        if not self.username or not self.password:
-            raise ValueError("IMAP operations require username and password")
+        username, password = self._require_imap_credentials()
 
         if message_id:
             clean_id = message_id.strip()
@@ -511,7 +525,7 @@ class BrainsOSMailClient:
 
         if seq_num:
             with imaplib.IMAP4(self.imap_host, self.imap_port) as imap:
-                imap.login(self.username, self.password)
+                imap.login(username, password)
                 mailbox = _sanitize_imap_mailbox(folder)
                 status, _ = imap.select(mailbox)
                 if status != "OK":
@@ -523,31 +537,7 @@ class BrainsOSMailClient:
                 raw_email = data[0][1]
                 if not isinstance(raw_email, (bytes, bytearray)):
                     return None
-                msg = email.message_from_bytes(raw_email)
-                body = ""
-                if msg.is_multipart():
-                    for part in msg.walk():
-                        if part.get_content_type() == "text/plain":
-                            payload = part.get_payload(decode=True)
-                            if isinstance(payload, bytes):
-                                body = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                            break
-                else:
-                    payload = msg.get_payload(decode=True)
-                    if isinstance(payload, bytes):
-                        body = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
-
-                return {
-                    "seq_num": str(seq_num),
-                    "message_id": msg.get("Message-ID", ""),
-                    "from": msg.get("From", ""),
-                    "to": msg.get("To", ""),
-                    "subject": msg.get("Subject", ""),
-                    "date": msg.get("Date", ""),
-                    "in_reply_to": msg.get("In-Reply-To", ""),
-                    "references": msg.get("References", ""),
-                    "body": body.strip(),
-                }
+                return _parse_imap_message(raw_email, fetch_id)
 
         # If neither specified, fetch latest message in folder
         latest = self.fetch_messages(folder=folder, criteria="ALL", limit=1)

@@ -1,13 +1,13 @@
 # Cindy Pawford: Autonomous Agent Boundary & Operating Guardrails
 
-This document establishes the mandatory operational boundaries and permissions for autonomous agents working on **Cindy Pawford** (`data/agent_apps/cindypawford/`).
+This document establishes the mandatory operational boundaries and permissions for autonomous agents working on **Cindy Pawford** (`data/agents/bawtford/apps/cindypawford/`, legacy `data/agent_apps/cindypawford/`).
 
 ---
 
 ## 1. Permitted Scope of Work
 
 Autonomous agents operating on Cindy Pawford have write access strictly to the web canvas directory:
-- **Allowed Path**: `data/agent_apps/cindypawford/site/**` (mounted into the agent container as `/app/html/`).
+- **Allowed Path**: `data/agents/bawtford/apps/cindypawford/site/**` (legacy `data/agent_apps/cindypawford/site/**`; mounted into the agent container as `/app/html/`).
 - **Permitted File Types**: HTML (`.html`), CSS (`.css`), client-side JavaScript (`.js`), and static media assets (`.svg`, `.png`, `.jpg`, `.webp`).
 - **Development Goal**: Maintain and evolve the Cindy Pawford web atelier, enhance UI components, implement responsive styling, and author interactive features.
 
@@ -30,13 +30,13 @@ Autonomous agents are strictly forbidden from inspecting, modifying, moving, or 
 ## 3. Autonomous Deployment Protocol
 
 1. **Local Canvas Modification**:
-   - Write all code changes directly to `/app/html/` (`data/agent_apps/cindypawford/site/`).
+   - Write all code changes directly to `/app/html/` (`data/agents/bawtford/apps/cindypawford/site/`, legacy `data/agent_apps/cindypawford/site/`).
    - Validate HTML5 semantic correctness, CSS styling, and client-side JavaScript in browser or via local test suites.
 
 2. **Git Commit & Egress**:
    - Stage changes using `git add` within the canvas git repository.
    - Commit changes with descriptive messages adhering to project format.
-   - Push to branch `main` via `git push origin main`. Outbound git traffic routes through `brainsos-net-egress-proxy:8082`, which injects the authenticated egress token in transit.
+   - Push to branch `main` via `git push origin main`. Outbound git traffic routes through `brainsos-agent-egress-proxy:8082`, which injects the authenticated egress token in transit.
 
 3. **Blind Deployment & CDN Invalidation**:
    - Upstream GitHub Actions (`.github/workflows/deploy-sst.yml`) and host deployment scripts automatically trigger on commit detection.

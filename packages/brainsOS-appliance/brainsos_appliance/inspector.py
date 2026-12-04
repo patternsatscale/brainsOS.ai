@@ -24,7 +24,7 @@ def inspect_firstboot_status(repo_root: Optional[Path] = None) -> Dict[str, Any]
     if is_initialized:
         try:
             init_timestamp = init_flag.read_text().strip()
-        except Exception:
+        except OSError:
             init_timestamp = "unknown"
 
     env_exists = env_file.is_file()
@@ -45,7 +45,12 @@ def inspect_firstboot_status(repo_root: Optional[Path] = None) -> Dict[str, Any]
 
 
 def query_imdsv2_metadata(timeout: float = 1.0) -> Dict[str, Any]:
-    """Safely query AWS EC2 IMDSv2 metadata with short timeout."""
+    """Safely query AWS EC2 IMDSv2 metadata with short timeout.
+
+    EC2 exposes host metadata on the link-local IP ``169.254.169.254``. IMDSv2
+    requires a session token obtained via ``PUT`` (rather than bare IMDSv1 ``GET``)
+    so simple URL-fetch SSRF bugs or open proxies cannot extract IAM/host details.
+    """
     token_url = "http://169.254.169.254/latest/api/token"
     token = None
     try:
@@ -142,8 +147,9 @@ def evaluate_ami_findings(
 ) -> Dict[str, Any]:
     """Evaluate AWS EC2 GetImageFindings payload and assert 0 blocking fixable vulnerabilities.
 
-    Unfixed upstream kernel CVEs (``FixAvailable: false``) are tracked separately from
-    actionable vulnerabilities (``FixAvailable: true``).
+    Unfixed upstream kernel CVEs (``FixAvailable: false`` in Canonical/NVD OVAL feeds)
+    have no Ubuntu package patch available yet, so they are counted for visibility but
+    excluded from the release gate unless a patch exists (``FixAvailable: true``).
     """
     findings = findings_payload.get("Findings") or findings_payload.get("findings") or []
     total_by_sev: Dict[str, int] = {}

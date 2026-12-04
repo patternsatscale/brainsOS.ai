@@ -7,12 +7,24 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+    # shellcheck source=../lib/common.sh
+    source "${_COMMON_LIB}"
+    REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+    REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 
-# Source host environment if present
+# Run from REPO_ROOT so `docker compose` discovers the root compose files from any CWD.
+cd "${REPO_ROOT}"
+
+# Source host environment with set -a so child docker compose commands inherit variables.
 if [[ -f "$REPO_ROOT/.env" ]]; then
+    set -a
     # shellcheck disable=SC1091
     source "$REPO_ROOT/.env"
+    set +a
 fi
 
 echo "[INFO] ======================================================================"

@@ -10,7 +10,9 @@ from brainsos_skills.models import Skill
 class SkillRegistry:
     """Central registry storing and resolving brainsOS skills."""
 
-    def __init__(self):
+    def __init__(self) -> None:
+        # Keyed by unique skill.name so register(..., overwrite=True) enforces
+        # last-layer-wins precedence during hierarchical loading.
         self._skills: Dict[str, Skill] = {}
 
     def register(self, skill: Skill, overwrite: bool = True) -> None:

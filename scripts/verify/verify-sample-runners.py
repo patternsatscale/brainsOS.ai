@@ -26,23 +26,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-# Enforce Rule 13 Precondition
-env_file = REPO_ROOT / ".env"
-if not env_file.is_file():
-    print("[ERROR] (Rule 13 Precondition): No .env file present. Execution halted.", file=sys.stderr)
-    sys.exit(1)
-
-# Ensure packages are importable
-for pkg in ["brainsOS-mail", "brainsOS-queue", "brainsOS-agent", "brainsOS-runner", "brainsOS-telemetry"]:
-    pkg_path = str(REPO_ROOT / "packages" / pkg)
-    if pkg_path not in sys.path:
-        sys.path.insert(0, pkg_path)
-
-from brainsos_agent.adapters import get_runtime_adapter  # noqa: E402
-from brainsos_agent.models import AgentProfile  # noqa: E402
-from brainsos_mail.models import ParsedInboundEmail  # noqa: E402
-from brainsos_runner import AgentTurnRequest, ChatMessage, WarmHttpRunnerClient  # noqa: E402
-
 GREEN = "\033[0;32m"
 BLUE = "\033[0;34m"
 YELLOW = "\033[1;33m"
@@ -62,27 +45,45 @@ def log_warn(msg: str) -> None:
     print(f"{YELLOW}[WARN]{NC} {msg}")
 
 
+def _ensure_repo_packages() -> None:
+    """Add monorepo package directories to sys.path when invoked outside an editable venv."""
+    for pkg in (
+        "brainsOS-mail",
+        "brainsOS-queue",
+        "brainsOS-agent",
+        "brainsOS-runner",
+        "brainsOS-telemetry",
+    ):
+        pkg_path = str(REPO_ROOT / "packages" / pkg)
+        if pkg_path not in sys.path:
+            sys.path.insert(0, pkg_path)
+
+
 async def test_direct_runner_ipc() -> None:
+    from brainsos_runner import AgentTurnRequest, ChatMessage, WarmHttpRunnerClient
+
     print(f"\n{BOLD}--- Step 1: Direct IPC Invocation across Runner Containers ---{NC}")
 
     # 1. Claude SDK Runner (:8001)
     claude_endpoint = os.getenv("CLAUDE_RUNNER_URL", "http://127.0.0.1:8001")
     log_info(f"Connecting to Claude SDK Runner at {claude_endpoint}...")
     client_claude = WarmHttpRunnerClient(claude_endpoint, default_timeout_sec=60)
-    assert await client_claude.check_health(), f"Claude runner /healthz failed at {claude_endpoint}"
-    log_success("Claude runner /healthz is OK.")
+    try:
+        assert await client_claude.check_health(), f"Claude runner /healthz failed at {claude_endpoint}"
+        log_success("Claude runner /healthz is OK.")
 
-    req_claude = AgentTurnRequest(
-        run_id=f"demo-claude-{int(time.time())}",
-        agent_id="claude",
-        model="gemma2:2b",
-        system_prompt="You are Claude Demo Agent. Tell a joke about Claude.",
-        conversation=[ChatMessage(role="user", content="Hey Claude, tell me a joke!")],
-        workspace_dir=str(REPO_ROOT / "data" / "agent_workspaces" / "claude"),
-        timeout_sec=60,
-    )
-    res_claude = await client_claude.execute_turn(req_claude)
-    await client_claude.aclose()
+        req_claude = AgentTurnRequest(
+            run_id=f"demo-claude-{int(time.time())}",
+            agent_id="claude",
+            model="gemma2:2b",
+            system_prompt="You are Claude Demo Agent. Tell a joke about Claude.",
+            conversation=[ChatMessage(role="user", content="Hey Claude, tell me a joke!")],
+            workspace_dir=str(REPO_ROOT / "data" / "agent_workspaces" / "claude"),
+            timeout_sec=60,
+        )
+        res_claude = await client_claude.execute_turn(req_claude)
+    finally:
+        await client_claude.aclose()
     assert res_claude.status == "completed", f"Claude runner failed: {res_claude.error_message}"
     assert len(res_claude.output_text) > 10, "Claude joke output was empty"
     print(f"\n{BOLD}[Claude SDK Runner Response - claude@brainsos.local]:{NC}\n{res_claude.output_text}\n")
@@ -92,20 +93,22 @@ async def test_direct_runner_ipc() -> None:
     openai_endpoint = os.getenv("OPENAI_RUNNER_URL", "http://127.0.0.1:8002")
     log_info(f"Connecting to OpenAI SDK Runner at {openai_endpoint}...")
     client_openai = WarmHttpRunnerClient(openai_endpoint, default_timeout_sec=60)
-    assert await client_openai.check_health(), f"OpenAI runner /healthz failed at {openai_endpoint}"
-    log_success("OpenAI runner /healthz is OK.")
+    try:
+        assert await client_openai.check_health(), f"OpenAI runner /healthz failed at {openai_endpoint}"
+        log_success("OpenAI runner /healthz is OK.")
 
-    req_openai = AgentTurnRequest(
-        run_id=f"demo-gpt-{int(time.time())}",
-        agent_id="gpt",
-        model="gemma2:2b",
-        system_prompt="You are GPT Demo Agent. Tell a joke about Sam Altman.",
-        conversation=[ChatMessage(role="user", content="Hey GPT, tell me a joke!")],
-        workspace_dir=str(REPO_ROOT / "data" / "agent_workspaces" / "gpt"),
-        timeout_sec=60,
-    )
-    res_openai = await client_openai.execute_turn(req_openai)
-    await client_openai.aclose()
+        req_openai = AgentTurnRequest(
+            run_id=f"demo-gpt-{int(time.time())}",
+            agent_id="gpt",
+            model="gemma2:2b",
+            system_prompt="You are GPT Demo Agent. Tell a joke about Sam Altman.",
+            conversation=[ChatMessage(role="user", content="Hey GPT, tell me a joke!")],
+            workspace_dir=str(REPO_ROOT / "data" / "agent_workspaces" / "gpt"),
+            timeout_sec=60,
+        )
+        res_openai = await client_openai.execute_turn(req_openai)
+    finally:
+        await client_openai.aclose()
     assert res_openai.status == "completed", f"OpenAI runner failed: {res_openai.error_message}"
     assert len(res_openai.output_text) > 10, "OpenAI joke output was empty"
     print(f"\n{BOLD}[OpenAI SDK Runner Response - gpt@brainsos.local]:{NC}\n{res_openai.output_text}\n")
@@ -113,6 +116,11 @@ async def test_direct_runner_ipc() -> None:
 
 
 async def test_email_adapter_pipeline() -> None:
+    from brainsos_agent.adapters import get_runtime_adapter
+    from brainsos_agent.context import ContextAssembler
+    from brainsos_agent.models import AgentProfile
+    from brainsos_mail.models import ParsedInboundEmail
+
     print(f"\n{BOLD}--- Step 2: Email Routing & Context Assembly Adapter Pipeline ---{NC}")
 
     # Load agent profiles from config/default_settings/agents.yaml (or fallback)
@@ -121,7 +129,10 @@ async def test_email_adapter_pipeline() -> None:
         if (REPO_ROOT / "data" / "settings" / "agents.yaml").is_file()
         else (REPO_ROOT / "config" / "default_settings" / "agents.yaml")
     )
-    profiles = AgentProfile.from_manifest_yaml(manifest_file)
+    raw_profiles = AgentProfile.from_manifest_yaml(manifest_file)
+    profiles: list[AgentProfile] = (
+        raw_profiles if isinstance(raw_profiles, list) else [raw_profiles]
+    )
     claude_profile = next((p for p in profiles if p.id == "claude"), None)
     gpt_profile = next((p for p in profiles if p.id == "gpt"), None)
 
@@ -172,7 +183,6 @@ async def test_email_adapter_pipeline() -> None:
     log_success(f"Outbound reply generated for {gpt_profile.email}: {outbound_gpt.body[:60]!r}...")
 
     # 3. Rule 1 Memory Purity Check
-    from brainsos_agent.context import ContextAssembler
     claude_thread_file = ContextAssembler.get_thread_file_path(claude_profile.memory_root, claude_thread_id)
     gpt_thread_file = ContextAssembler.get_thread_file_path(gpt_profile.memory_root, gpt_thread_id)
 
@@ -192,6 +202,14 @@ async def test_email_adapter_pipeline() -> None:
 
 
 async def main() -> None:
+    # Enforce Rule 13 Precondition inside main() so importing this module stays side-effect-free.
+    env_file = REPO_ROOT / ".env"
+    if not env_file.is_file():
+        print("[ERROR] (Rule 13 Precondition): No .env file present. Execution halted.", file=sys.stderr)
+        raise SystemExit(1)
+
+    _ensure_repo_packages()
+
     print(f"{BOLD}================================================================={NC}")
     print(f"{BOLD} brainsOS: Sample Runners & Demos Verification Suite            {NC}")
     print(f"{BOLD}================================================================={NC}")

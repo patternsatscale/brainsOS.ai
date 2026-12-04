@@ -1,4 +1,11 @@
-"""Command-line interface for brainsOS appliance operations."""
+"""Command-line interface for brainsOS appliance operations.
+
+Provides four subcommands for the AMI and host lifecycle:
+- ``validate``: static HCL and plugin verification via Packer.
+- ``build``: golden or incremental AMI creation delegated to ``build-ami.sh``.
+- ``status``: live first-boot state and EC2 IMDSv2 metadata inspection.
+- ``audit``: host hardening verification (Docker logs, journald, UFW).
+"""
 
 import argparse
 import json
@@ -188,6 +195,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("==================================================")
         return 0
 
+    # Unix convention: return exit code 0 on success so callers/scripts can chain `&&`.
     return 0
 
 

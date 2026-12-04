@@ -60,7 +60,7 @@ def _safe_int(val, fallback=1):
 def find_repo_root():
     d = os.path.abspath(os.path.dirname(__file__))
     while d != os.path.dirname(d):
-        if os.path.exists(os.path.join(d, "config", "agents.yaml")) or os.path.exists(os.path.join(d, ".git")):
+        if os.path.exists(os.path.join(d, "config", "default_settings", "agents.yaml")) or os.path.exists(os.path.join(d, ".git")):
             return d
         d = os.path.dirname(d)
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -564,7 +564,7 @@ def build_portal():
     eras = eras_data.get("eras", [])
 
     # Ensure logbook entries are sorted reverse-chronologically (latest at the top)
-    entries.sort(key=lambda e: e.get("timestamp", ""), reverse=True)
+    entries.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
 
     # Render entries
     timeline_html = "\n".join([render_timeline_entry(entry) for entry in entries])
@@ -1071,6 +1071,7 @@ def build_portal():
 </html>
 """
 
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
     with open(OUTPUT_HTML_PATH, "w", encoding="utf-8") as f:
         f.write(full_html)
 

@@ -1,3 +1,10 @@
+/**
+ * Shared TypeScript contracts for the email sanitizer pipeline:
+ *   - `ApprovedEmailPayload`: sanitized email written to S3 `approved/<messageId>.json`.
+ *   - `QuarantinedEmailPayload`: rejected email + reason written to S3 `quarantine/<messageId>.json`.
+ *   - `ClaimCheckMessage`: compact S3 pointer sent to SQS (`< 256 KB`).
+ */
+
 export interface ApprovedEmailPayload {
   version: "1.0";
   messageId: string;
@@ -39,6 +46,7 @@ export interface ClaimCheckMessage {
   timestamp: string;
 }
 
+// Discriminated union on `status` forces callers to handle both APPROVED and QUARANTINED branches at compile time.
 export type PipelineVerdict =
   | {
       status: "APPROVED";

@@ -14,6 +14,7 @@ from pathlib import Path
 
 def _format_dt(dt_val: datetime.datetime | float) -> str:
     """Format datetime or unix timestamp into RFC 5545 UTC timestamp (YYYYMMDDTHHMMSSZ)."""
+    # Naive datetimes are assumed UTC so calendar invites never shift across timezones.
     if isinstance(dt_val, (int, float)):
         dt = datetime.datetime.fromtimestamp(dt_val, tz=datetime.timezone.utc)
     elif isinstance(dt_val, datetime.datetime):
@@ -29,6 +30,8 @@ def _format_dt(dt_val: datetime.datetime | float) -> str:
 
 def _escape_ics_text(text: str) -> str:
     """Escape special characters in text according to RFC 5545."""
+    # Backslashes are escaped first so escaped semicolons/commas/newlines aren't
+    # double-escaped into literal backslashes by a later pass.
     if not text:
         return ""
     text = text.replace("\\", "\\\\")
@@ -104,6 +107,7 @@ def generate_ics_event(
     lines.append("END:VCALENDAR")
     lines.append("")  # Trailing newline
 
+    # RFC 5545 mandates CRLF (\r\n) line endings for iCalendar interoperability.
     return "\r\n".join(lines)
 
 
@@ -120,7 +124,7 @@ def write_ics_file(file_path: str | Path, ics_content: str) -> Path:
     path = Path(file_path).resolve()
     path_str = str(path)
 
-    # Rule 1 Memory Plane Purity Guard
+    # Rule 1 Memory Plane Purity Guard: .ics artifacts belong in /workspace, never /memories.
     if "/memories" in path_str or "agent_memories" in path_str:
         raise ValueError(
             f"Rule 1 Invariant Violation: Calendar .ics path '{file_path}' resides within /memories. "

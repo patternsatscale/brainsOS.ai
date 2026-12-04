@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   LogOut,
@@ -6,7 +6,7 @@ import {
   AlertTriangle,
   RefreshCw
 } from 'lucide-react';
-import { AuthenticatedUser, DEFAULT_USER, getInitials } from '../types/user';
+import { AuthenticatedUser, DEFAULT_USER, fetchAuthenticatedUser, getInitials } from '../types/user';
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -26,6 +26,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [internalUser, setInternalUser] = useState<AuthenticatedUser>(initialUser || DEFAULT_USER);
+  const logoutTimerRef = useRef<number | null>(null);
 
   // Sync internal user if prop updates
   useEffect(() => {
@@ -34,49 +35,19 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
   }, [initialUser]);
 
-  // Refresh authenticated user identity when modal opens so it stays in sync with Authentik
+  // Refresh authenticated user identity when modal opens so it stays in sync with Authentik.
+  // Because `internalUser` renders directly (`activeUser = internalUser`), the fetched profile
+  // updates the card immediately instead of being shadowed by a stale `initialUser` prop.
   useEffect(() => {
     if (!isOpen) return;
-
-    const applyUserPayload = (raw: any) => {
-      const u = raw?.user && typeof raw.user === 'object' ? raw.user : raw;
-      if (u && typeof u.username === 'string' && u.username.trim()) {
-        const uname = u.username.trim();
-        setInternalUser({
-          username: uname,
-          name: u.name || (uname.toLowerCase() === 'admin' ? 'Appliance Administrator' : uname),
-          email: u.email || `${uname}@brainsos.ai`,
-          isSuperuser: u.is_superuser !== undefined ? Boolean(u.is_superuser) : true,
-          lastLogin: u.last_login
-            ? new Date(u.last_login).toLocaleString(undefined, {
-                month: 'short',
-                day: 'numeric',
-                hour: '2-digit',
-                minute: '2-digit',
-              })
-            : 'Active SSO Session',
-          avatarUrl: u.avatar || undefined,
-        });
-        return true;
-      }
-      return false;
-    };
-
-    fetch('/api/v3/core/users/me/', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (applyUserPayload(data)) return null;
-        return fetch('/api/v1/system/me', { credentials: 'include' }).then((r) => (r.ok ? r.json() : null));
-      })
-      .then((fallbackData) => {
-        if (fallbackData) applyUserPayload(fallbackData);
-      })
-      .catch(() => {
-        // Keep default user on preview / error
-      });
+    const controller = new AbortController();
+    fetchAuthenticatedUser(controller.signal).then((fetched) => {
+      if (fetched) setInternalUser(fetched);
+    });
+    return () => controller.abort();
   }, [isOpen]);
 
-  // Close on Escape key
+  // Two-stage Escape dismissal: cancel logout confirmation first, then close the modal.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
@@ -99,9 +70,17 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    return () => {
+      if (logoutTimerRef.current !== null) {
+        window.clearTimeout(logoutTimerRef.current);
+      }
+    };
+  }, []);
+
   if (!isOpen) return null;
 
-  const activeUser = initialUser || internalUser;
+  const activeUser = internalUser;
 
   const handleExecuteLogout = () => {
     setLoggingOut(true);
@@ -111,15 +90,17 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
 
     const isMock = typeof window !== 'undefined' && window.location.search.includes('mock=true');
-    const isLive = !isMock;
-
-    setTimeout(() => {
-      if (isLive) {
+    if (logoutTimerRef.current !== null) {
+      window.clearTimeout(logoutTimerRef.current);
+    }
+    logoutTimerRef.current = window.setTimeout(() => {
+      logoutTimerRef.current = null;
+      if (!isMock) {
+        // Redirect through Authentik's invalidation flow so the IdP session cookie is
+        // revoked before returning the browser to the authentication flow.
         window.location.href = '/flows/-/default/invalidation/?next=/flows/-/default/authentication/';
       } else {
-        window.location.href = window.location.port === '3034' 
-          ? 'http://localhost:3033/login.html'
-          : '/login.html';
+        window.location.href = '/?mock=true';
       }
     }, 500);
   };
@@ -133,7 +114,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         aria-hidden="true"
       />
 
-      {/* 2. Anchored Popout Card (Google-style bottom-left spine popout) */}
+      {/* 2. Anchored Popout Card (stopPropagation keeps clicks inside the card from hitting the backdrop) */}
       <div
         className="fixed left-3 sm:left-20 bottom-16 sm:bottom-3.5 z-50 w-[calc(100vw-1.5rem)] sm:w-[350px] max-w-[360px] bg-[#121620] border border-white/10 rounded-3xl shadow-[0_20px_50px_rgba(0,0,0,0.85)] p-4 text-slate-200 animate-in fade-in zoom-in-95 duration-150 select-none"
         role="dialog"

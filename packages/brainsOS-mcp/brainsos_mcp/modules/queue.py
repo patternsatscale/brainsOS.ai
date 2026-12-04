@@ -9,9 +9,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
 
+# Size and depth caps prevent oversized or deeply nested JSON payloads from exhausting
+# SQLite storage, memory, or recursion depth.
 _MAX_PAYLOAD_BYTES = 16_384
 _MAX_PAYLOAD_DEPTH = 64
 
+# Allowlist prevents agents from enqueueing privileged internal worker tasks.
 _ALLOWED_TASK_TYPES = frozenset(
     {
         "mcp_sample_task",
@@ -23,6 +26,7 @@ _ALLOWED_TASK_TYPES = frozenset(
     }
 )
 
+# Blocks agents from spoofing internal mail-worker control fields anywhere in the JSON tree.
 _FORBIDDEN_PAYLOAD_KEYS = frozenset(
     {
         "raw_mime",
@@ -34,11 +38,19 @@ _FORBIDDEN_PAYLOAD_KEYS = frozenset(
     }
 )
 
+# Canonical override keys: Python dicts are case-sensitive ('TENANT_ID' != 'tenant_id'),
+# so any case/whitespace variant of a scope or task_type key is rejected outright.
 _SCOPE_KEYS = frozenset({"tenant_id", "agent_id", "partition_key"})
 _CANONICAL_OVERRIDE_KEYS = _SCOPE_KEYS | frozenset({"task_type"})
 
 
+def _get_pinned_agent() -> str:
+    return (os.getenv("BRAINSOS_AGENT_ID") or "").strip()
+
+
 def _find_forbidden_key(obj: Any) -> str | None:
+    # Iterative DFS with explicit stack avoids Python's RecursionError on deeply nested
+    # adversarial JSON (e.g. 200+ nested dicts/lists), failing cleanly past depth 64.
     stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
         current, depth = stack.pop()
@@ -113,9 +125,10 @@ def register_queue_tools(mcp: FastMCP) -> list[str]:
                         }
                     )
 
-            active_agent = (os.getenv("BRAINSOS_AGENT_ID") or "").strip()
+            # Tenant pinning: reject cross-tenant scope claims and stamp canonical tenant fields.
+            active_agent = _get_pinned_agent()
             if active_agent:
-                for scope_key in ("tenant_id", "agent_id", "partition_key"):
+                for scope_key in sorted(_SCOPE_KEYS):
                     if scope_key in payload:
                         val = str(payload[scope_key]).strip()
                         if val != active_agent:
@@ -154,7 +167,7 @@ def register_queue_tools(mcp: FastMCP) -> list[str]:
             if not task:
                 return json.dumps({"success": False, "error": f"Task '{task_id}' not found"})
 
-            active_agent = (os.getenv("BRAINSOS_AGENT_ID") or "").strip()
+            active_agent = _get_pinned_agent()
             if active_agent:
                 task_payload = task.payload if isinstance(task.payload, dict) else {}
                 task_tenant = (
@@ -162,6 +175,8 @@ def register_queue_tools(mcp: FastMCP) -> list[str]:
                     or task_payload.get("tenant_id")
                     or task_payload.get("agent_id")
                 )
+                # Return the same 'not found' message as missing tasks so one tenant
+                # cannot probe whether a task_id belongs to another tenant.
                 if task_tenant != active_agent:
                     return json.dumps(
                         {"success": False, "error": f"Task '{task_id}' not found"}

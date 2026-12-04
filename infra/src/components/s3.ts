@@ -9,6 +9,7 @@ export function createMailIngressBucket(stage: string) {
     forceDestroy: true,
   });
 
+  // Defense-in-depth: block all 4 public S3 access vectors on raw/approved/quarantined mail.
   new aws.s3.BucketPublicAccessBlock(`BrainsOSMailIngressPAB-${cleanStage}`, {
     bucket: ingressBucket.id,
     blockPublicAcls: true,
@@ -17,6 +18,7 @@ export function createMailIngressBucket(stage: string) {
     restrictPublicBuckets: true,
   });
 
+  // Auto-expire email artifacts by prefix: raw/ (7d) -> approved/ (14d) -> quarantine/ (30d forensic audit).
   new aws.s3.BucketLifecycleConfigurationV2(`BrainsOSMailIngressLifecycle-${cleanStage}`, {
     bucket: ingressBucket.id,
     rules: [
@@ -41,6 +43,8 @@ export function createMailIngressBucket(stage: string) {
     ],
   });
 
+  // Restrict SES writes strictly to our AWS Account ID (`AWS:SourceAccount`) to prevent the
+  // AWS Confused Deputy attack where another account's SES rule targets our bucket name.
   const bucketPolicy = new aws.s3.BucketPolicy(`BrainsOSMailIngressBucketPolicy-${cleanStage}`, {
     bucket: ingressBucket.id,
     policy: $interpolate`{
@@ -72,6 +76,8 @@ export function createMailIngressBucket(stage: string) {
   };
 }
 
+// CloudFront distributions require an origin resource even when a `viewer-request`
+// CloudFront Function short-circuits every request with a `302` redirect before S3 is reached.
 export function createDummyOriginBucket(subdomain: string, zoneName: string) {
   const cleanZone = zoneName.replace(/[^a-zA-Z0-9]/g, "-");
   const dummyBucket = new aws.s3.Bucket("BrainsOSDummyOriginBucket", {

@@ -17,7 +17,7 @@ import sys
 def find_repo_root():
     d = os.path.abspath(os.path.dirname(__file__))
     while d != os.path.dirname(d):
-        if os.path.exists(os.path.join(d, "config", "agents.yaml")) or os.path.exists(os.path.join(d, ".git")):
+        if os.path.exists(os.path.join(d, "config", "default_settings", "agents.yaml")) or os.path.exists(os.path.join(d, ".git")):
             return d
         d = os.path.dirname(d)
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -219,7 +219,8 @@ def ingest_pr(pr_num, pr_title, pr_author, commit_sha, summary, category=None, b
                 ts = timestamp
             else:
                 ts = datetime.datetime.now(datetime.timezone.utc)
-        except Exception:
+        except ValueError as exc:
+            print(f"[WARN] Invalid timestamp '{timestamp}' for PR #{pr_num}: {exc}; defaulting to UTC now.")
             ts = datetime.datetime.now(datetime.timezone.utc)
     else:
         ts = datetime.datetime.now(datetime.timezone.utc)
@@ -278,12 +279,13 @@ def ingest_pr(pr_num, pr_title, pr_author, commit_sha, summary, category=None, b
 
     entries.append(entry)
     # Sort entries by timestamp descending so the latest release is ALWAYS at the top
-    entries.sort(key=lambda e: e.get("timestamp", ""), reverse=True)
+    entries.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
     logbook["total_entries"] = len(entries)
     logbook["sort_order"] = "reverse_chronological"
     logbook["repository"] = "patternsatscale/CindyPawford-Online"
     logbook["entries"] = entries
 
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
     with open(LOGBOOK_JSON, "w", encoding="utf-8") as f:
         json.dump(logbook, f, indent=2)
 

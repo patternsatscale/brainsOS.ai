@@ -6,31 +6,26 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 cd "${REPO_ROOT}"
@@ -90,6 +85,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --week-slug)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        log_error "--week-slug requires a slug value."
+        exit 1
+      fi
       CUSTOM_SLUG="$2"
       shift 2
       ;;
@@ -187,6 +186,8 @@ if grep -q "cindy-active-coding-model" "${LITELLM_CONFIG}" 2>/dev/null; then
 fi
 CURRENT_CODING_MODEL="${CURRENT_CODING_MODEL:-brainsos-core}"
 
+mkdir -p "${ARCHIVE_DIR}"
+
 # Update eras.json
 ERA_RECORD=$(ERAS_FILE="${ERAS_FILE}" WEEK_SLUG="${WEEK_SLUG}" THEME_NAME="${THEME_NAME}" DATE_RANGE="${DATE_RANGE}" CLOSING_QUOTE="${CLOSING_QUOTE}" CURRENT_CODING_MODEL="${CURRENT_CODING_MODEL}" SNAPSHOT_DIR="${SNAPSHOT_DIR}" "${PYTHON_BIN}" - << 'EOF'
 import json, os, datetime
@@ -261,8 +262,14 @@ fi
 # ------------------------------------------------------------------------------
 log_info "Phase 4: Rotating active coding engine from model pool..."
 
+# Mechanism: Single-quoted `'EOF'` disables Bash interpolation inside Python
+# while passing inputs via env vars; warnings go to stderr so `$(...)` only
+# captures the chosen model name on stdout.
 NEW_MODEL=$(MODEL_POOL_FILE="${MODEL_POOL_FILE}" CURRENT_CODING_MODEL="${CURRENT_CODING_MODEL}" "${PYTHON_BIN}" - << 'EOF'
-import json, random, os
+import json
+import os
+import random
+import sys
 
 pool_path = os.environ["MODEL_POOL_FILE"]
 current_model = os.environ["CURRENT_CODING_MODEL"]
@@ -273,8 +280,8 @@ if os.path.exists(pool_path):
         with open(pool_path, "r", encoding="utf-8") as f:
             pool = json.load(f)
         models = pool.get("coding_models", models)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Failed to load model pool '{pool_path}'; using fallback list: {exc}", file=sys.stderr)
 
 # Pick next model distinct from current if pool > 1
 candidates = [m for m in models if m != current_model]
@@ -329,8 +336,8 @@ log_info "Phase 5: Resetting /app/html to pristine clean-slate canvas..."
 find "${SITE_DIR}" -mindepth 1 -maxdepth 1 ! -name ".git" -exec rm -rf {} +
 
 # Copy clean slate templates into site
-if [ -d "${CLEAN_SLATE_DIR}" ]; then
-  cp -r "${CLEAN_SLATE_DIR}/"* "${SITE_DIR}/"
+if [ -d "${CLEAN_SLATE_DIR}" ] && [ -n "$(ls -A "${CLEAN_SLATE_DIR}" 2>/dev/null)" ]; then
+  cp -R "${CLEAN_SLATE_DIR}/." "${SITE_DIR}/"
 else
   # Minimal fallback
   cat << 'EOF' > "${SITE_DIR}/index.html"
@@ -363,7 +370,7 @@ log_success "Clean slate seeded. Cindy Pawford primed for Era ${NEXT_ERA_NUM}."
 # 7. Rebuild Static Digital Museum Portal
 # ------------------------------------------------------------------------------
 log_info "Phase 6: Rebuilding digital museum gallery wall..."
-${PYTHON_BIN} "${REPO_ROOT}/scripts/apps/cindypawford/build-archive-portal.py"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/apps/cindypawford/build-archive-portal.py"
 
 log_info "================================================================="
 log_success "  'Seal & Reset' Pipeline Completed Successfully for ${WEEK_SLUG}!  "

@@ -19,7 +19,8 @@ RUN apt-get update -qq && \
 # Copy pinned uv binaries for high-performance package management
 COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /bin/
 
-# Environment defaults
+# Environment defaults: point HOME/TMPDIR at `/tmp` so tools work under
+# EphemeralDockerRunnerClient's `--read-only` rootfs + writable `/tmp` tmpfs.
 ENV PYTHONUNBUFFERED=1 \
     UV_SYSTEM_PYTHON=1 \
     HOME=/tmp \
@@ -35,5 +36,6 @@ COPY packages/brainsOS-telemetry /opt/brainsos/packages/brainsOS-telemetry
 COPY packages/brainsOS-runner /opt/brainsos/packages/brainsOS-runner
 RUN uv pip install --system "/opt/brainsos/packages/brainsOS-telemetry" "/opt/brainsos/packages/brainsOS-runner" "uvicorn==0.54.0"
 
+# Run strictly non-root (`10001:10001`) to match ephemeral sandbox `--user=10001:10001`.
 USER 10001:10001
 WORKDIR /workspace

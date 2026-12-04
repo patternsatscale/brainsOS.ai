@@ -13,41 +13,45 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[1;33m'
+  BLUE='\033[0;34m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  brainsos_load_env() {
+    local env_file="${1:-${REPO_ROOT}/.env}"
+    if [ ! -f "${env_file}" ]; then
+      log_error "Precondition Failed (Rule 13): No .env file present in repository root."
+      log_error "This machine is an unconfigured repository clone and must not run verification scripts."
+      exit 1
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    source "${env_file}"
+    set +a
+  }
 fi
 cd "${REPO_ROOT}"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
-echo -e "${BOLD}=================================================================${NC}"
-echo -e "${BOLD} brainsOS: Inbound External Email Ingress Verification Harness   ${NC}"
-echo -e "${BOLD}=================================================================${NC}"
+echo -e "${BOLD:-}=================================================================${NC:-}"
+echo -e "${BOLD:-} brainsOS: Inbound External Email Ingress Verification Harness   ${NC:-}"
+echo -e "${BOLD:-}=================================================================${NC:-}"
 
 # ------------------------------------------------------------------------------
 # 0. Rule 13 Precondition Gate: Mandatory .env check
 # ------------------------------------------------------------------------------
-if [ ! -f "${REPO_ROOT}/.env" ]; then
-    log_error "Precondition Failed (Rule 13): No .env file present in repository root."
-    log_error "This machine is an unconfigured repository clone and must not run verification scripts."
-    exit 1
-fi
-
-set -a
-# shellcheck disable=SC1091
-source "${REPO_ROOT}/.env"
-set +a
+brainsos_load_env "${REPO_ROOT}/.env"
 
 # Parse CLI options
 MODE="mock"
@@ -131,8 +135,12 @@ fi
 # ------------------------------------------------------------------------------
 log_info "Step 3: Validating brainsOS-mail Ingress Submodule (Pytest)..."
 MAIL_PKG_DIR="${REPO_ROOT}/packages/brainsOS-mail"
-"${PYTHON_BIN}" -m pytest "${MAIL_PKG_DIR}/tests/test_ingress.py" -q > /dev/null
-log_success "All 9 brainsOS-mail ingress unit tests passed (Config, Claim-Check, Injector, SQS Consumer, CLI)."
+if [ "${VERBOSE}" = true ]; then
+    "${PYTHON_BIN}" -m pytest "${MAIL_PKG_DIR}/tests/test_ingress.py" -v
+else
+    "${PYTHON_BIN}" -m pytest "${MAIL_PKG_DIR}/tests/test_ingress.py" -q > /dev/null
+fi
+log_success "brainsOS-mail ingress unit tests passed (Config, Claim-Check, Injector, SQS Consumer, CLI)."
 
 # ------------------------------------------------------------------------------
 # 4. Live E2E or Mock Pipeline Scenarios (TC-01 through TC-06)
@@ -289,9 +297,24 @@ if [ -n "${FORBIDDEN_FILES}" ]; then
     exit 1
 fi
 
-NON_MARKDOWN=$(find "${MEMORIES_DIR}" -type f ! -name "*.md" ! -name ".*" ! -name "subagents.json" 2>/dev/null || true)
+AGENTS_MEM_SCAN=("${MEMORIES_DIR}")
+AGENTS_BASE="${BRAINSOS_AGENTS_DIR:-${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}/agents}"
+if [ -d "${AGENTS_BASE}" ]; then
+    while IFS= read -r _mem; do
+        [ -n "${_mem}" ] && AGENTS_MEM_SCAN+=("${_mem}")
+    done < <(find "${AGENTS_BASE}" -mindepth 2 -maxdepth 2 -type d -name "memories" 2>/dev/null || true)
+fi
+
+NON_MARKDOWN=""
+for _scan_dir in "${AGENTS_MEM_SCAN[@]}"; do
+    [ -d "${_scan_dir}" ] || continue
+    _found=$(find "${_scan_dir}" -type f ! -name "*.md" ! -name ".*" ! -name "subagents.json" 2>/dev/null || true)
+    if [ -n "${_found}" ]; then
+        NON_MARKDOWN+="${_found}"$'\n'
+    fi
+done
 if [ -n "${NON_MARKDOWN}" ]; then
-    log_error "Memory plane purity violation! Non-markdown files detected in ${MEMORIES_DIR}:"
+    log_error "Memory plane purity violation! Non-markdown files detected in memory plane:"
     echo "${NON_MARKDOWN}"
     exit 1
 fi
@@ -301,18 +324,23 @@ log_success "TC-06: Memory plane purity strictly verified; zero raw mail, db, or
 # 7. Clean Teardown
 # ------------------------------------------------------------------------------
 log_info "Step 7: Performing clean teardown of test artifacts..."
-# Remove synthetic test messages containing our test signature
-if [ -d "${VMAIL_DIR}/bawtford/Maildir/new" ]; then
-    grep -rl "ingress-verify-" "${VMAIL_DIR}/bawtford/Maildir/new" 2>/dev/null | xargs rm -f 2>/dev/null || true
-fi
-if [ -d "${SPOOL_DIR}" ]; then
-    grep -rl "ingress-verify-" "${SPOOL_DIR}" 2>/dev/null | xargs rm -f 2>/dev/null || true
-fi
+# Use `while IFS= read -r` instead of `| xargs rm -f` so filenames with spaces
+# or special characters cannot split across words.
+for _clean_dir in "${VMAIL_DIR}/bawtford/Maildir/new" "${SPOOL_DIR}"; do
+    if [ -d "${_clean_dir}" ]; then
+        while IFS= read -r _match_file; do
+            [ -n "${_match_file}" ] && rm -f -- "${_match_file}"
+        done < <(grep -rl "ingress-verify-" "${_clean_dir}" 2>/dev/null || true)
+    fi
+done
 
 # Also clean via container exec in case of permission boundaries
 docker compose exec -T mail-server sh -c '
-    grep -rl "ingress-verify-" /var/mail/vmail/bawtford/Maildir/new 2>/dev/null | xargs rm -f 2>/dev/null || true
-    grep -rl "ingress-verify-" /var/spool/brainsos/inbound 2>/dev/null | xargs rm -f 2>/dev/null || true
+    for d in /var/mail/vmail/bawtford/Maildir/new /var/spool/brainsos/inbound; do
+        [ -d "$d" ] && grep -rl "ingress-verify-" "$d" 2>/dev/null | while IFS= read -r f; do
+            rm -f -- "$f"
+        done
+    done
 ' 2>/dev/null || true
 
 log_success "Teardown complete: zero lingering test artifacts."

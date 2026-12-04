@@ -51,6 +51,8 @@ if [ "$(id -u)" -eq 0 ] && [ -e "${_owner_ref}" ]; then
   chown -R "${_target_uid}:${_target_gid}" /run/mitmproxy
 fi
 
+# Scrub the plaintext web UI password from the process environment now that the argon2
+# hash is safely written to /run/mitmproxy/config.yaml (`0600`), then replace PID 1 with mitmweb.
 unset TOOL_EGRESS_WEB_PASSWORD
 
 exec /usr/local/bin/docker-entrypoint.sh "$@"

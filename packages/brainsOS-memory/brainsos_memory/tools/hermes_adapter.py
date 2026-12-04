@@ -43,6 +43,8 @@ HERMES_TOOLS = (
 
 def register_hermes_tools(ctx: Any) -> None:
     """Register native OKF tools with Hermes Agent plugin loader."""
+    # Adapter pattern: decouples portable JSON schemas/handlers in registry.py from
+    # Hermes's runtime-specific ctx.register_tool() plugin API.
     logger.info("Registering brainsOS-memory tools with Hermes...")
     for name, schema, handler, emoji, desc in HERMES_TOOLS:
         try:

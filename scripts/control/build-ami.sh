@@ -8,46 +8,41 @@
 # public after an AWS Block Public Access pre-flight.
 #
 # Recommended release flow:
-#   1. ./scripts/control/build-ami.sh --ref v0.1.0           # private AMI
-#   2. Rehearse the private AMI (#320)
-#   3. ./scripts/control/build-ami.sh --promote ami-0123...  # make public
+#   1. ./scripts/control/build-ami.sh --incremental --ref v0.5.3   # fast delta AMI
+#   2. Rehearse the private AMI (#320 / #338)
+#   3. ./scripts/control/build-ami.sh --promote ami-0123...        # make public
 #
 # Usage:
 #   ./scripts/control/build-ami.sh [OPTIONS]
 #
-# Options:
-#   --ref REF               Git tag/branch/commit to bake (Default: latest v* tag)
-#   --allow-dirty           Permit building while the working tree has local changes
-#   --region REGION         Target AWS region (Default: us-east-1 or $AWS_REGION)
-#   --instance-type TYPE    EC2 instance type for builder (Default: c7g.xlarge)
-#   --volume-size SIZE      Root EBS volume size in GB (Default: 50)
-#   --ssh-interface IFACE   Packer communicator interface (Default: session_manager)
-#   --publish-community     Publish publicly at build time (prefer --promote)
-#   --promote AMI_ID        Make an existing private AMI public (BPA pre-flight)
-#   --keep-stage            Keep the staged artifact directory after exit
-#   --validate-only         Validate Packer templates without starting build
-#   --dry-run               Stage + scan the artifact and print the build command
-#   -h, --help              Show this help message
+# Run `./scripts/control/build-ami.sh --help` for full option documentation.
 # ==============================================================================
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback preserves standalone execution without scripts/lib/.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 export PATH="${REPO_ROOT}/.venv/bin:${HOME}/.local/bin:${PATH}"
 
@@ -86,8 +81,8 @@ Usage:
 
 Options:
   --ref REF                   Git tag/branch/commit to bake (Default: latest v* tag)
-  --name NAME                 Explicit EC2 AMI name (e.g. brainsos-v0.5.1-arm64)
-  --display-name LABEL        EC2 Console Name tag (e.g. "brainsOS 0.5.1 (ARM64)")
+  --name NAME                 Explicit EC2 AMI name (e.g. brainsos-v0.5.3-arm64)
+  --display-name LABEL        EC2 Console Name tag (e.g. "brainsOS 0.5.3 (ARM64)")
   --incremental               Delta-build atop the newest self-owned brainsos-* ARM64 AMI (~5m)
   --from-ami AMI_ID           Explicit base AMI ID for incremental delta builds
   --allow-dirty               Permit building while the working tree has local changes
@@ -107,7 +102,7 @@ Options:
   -h, --help                  Show this help message
 
 Release flow:
-  1. build-ami.sh --incremental --ref v0.5.1   (fast ~5m delta AMI)
+  1. build-ami.sh --incremental --ref v0.5.3   (fast ~5m delta AMI)
   2. rehearse the private AMI                  (#320 / #338)
   3. build-ami.sh --promote <ami-id>           (public)
 EOF
@@ -116,6 +111,13 @@ EOF
 require_arg() {
   if [ -z "${2:-}" ] || [[ "${2}" == --* ]]; then
     log_error "Option $1 requires a value."
+    exit 1
+  fi
+}
+
+require_pos_int() {
+  if ! [[ "${2}" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "Invalid $1 '${2}': must be a positive integer."
     exit 1
   fi
 }
@@ -130,9 +132,9 @@ while [ $# -gt 0 ]; do
     --allow-dirty)    ALLOW_DIRTY=true; shift ;;
     --region)         require_arg "$1" "${2:-}"; AWS_REGION="$2"; shift 2 ;;
     --instance-type)  require_arg "$1" "${2:-}"; INSTANCE_TYPE="$2"; shift 2 ;;
-    --volume-size)    require_arg "$1" "${2:-}"; VOLUME_SIZE="$2"; shift 2 ;;
-    --volume-throughput) require_arg "$1" "${2:-}"; VOLUME_THROUGHPUT="$2"; shift 2 ;;
-    --volume-iops)    require_arg "$1" "${2:-}"; VOLUME_IOPS="$2"; shift 2 ;;
+    --volume-size)    require_arg "$1" "${2:-}"; require_pos_int "$1" "$2"; VOLUME_SIZE="$2"; shift 2 ;;
+    --volume-throughput) require_arg "$1" "${2:-}"; require_pos_int "$1" "$2"; VOLUME_THROUGHPUT="$2"; shift 2 ;;
+    --volume-iops)    require_arg "$1" "${2:-}"; require_pos_int "$1" "$2"; VOLUME_IOPS="$2"; shift 2 ;;
     --ssh-interface)  require_arg "$1" "${2:-}"; SSH_INTERFACE="$2"; shift 2 ;;
     --publish-community) PUBLISH_COMMUNITY=true; shift ;;
     --verify-coldboot) VERIFY_COLDBOOT=true; shift ;;
@@ -292,7 +294,10 @@ packer_vars() {
 # --validate-only does not need a staged artifact; an empty directory suffices.
 if [ "${VALIDATE_ONLY}" = true ]; then
   STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/brainsos-ami-validate.XXXXXX")"
-  mapfile -t VARS < <(packer_vars "${STAGE_PARENT}" "validate" "0000000")
+  VARS=()
+  while IFS= read -r _pvar; do
+    [ -n "${_pvar}" ] && VARS+=("${_pvar}")
+  done < <(packer_vars "${STAGE_PARENT}" "validate" "0000000")
   log_info "Validating Packer templates..."
   "${PACKER_BIN}" init "${PACKER_DIR}" >/dev/null
   "${PACKER_BIN}" validate "${VARS[@]}" "${PACKER_DIR}"
@@ -412,7 +417,10 @@ if ! bash "${PROVISION_SH}" --scan-only --app-dir "${STAGE_DIR}"; then
 fi
 
 # 6. Packer validate against the staged artifact
-mapfile -t VARS < <(packer_vars "${STAGE_DIR}" "${BUILD_REF}" "${BUILD_COMMIT}")
+VARS=()
+while IFS= read -r _pvar; do
+  [ -n "${_pvar}" ] && VARS+=("${_pvar}")
+done < <(packer_vars "${STAGE_DIR}" "${BUILD_REF}" "${BUILD_COMMIT}")
 if [ -n "${PACKER_BIN}" ]; then
   log_info "Validating Packer templates..."
   "${PACKER_BIN}" init "${PACKER_DIR}" >/dev/null

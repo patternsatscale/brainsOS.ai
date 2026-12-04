@@ -97,8 +97,17 @@ MEMORIES_DIR="${BRAINSOS_AGENT_MEMORIES_DIR:-${BRAINSOS_DATA_DIR:-./data}/agent_
 if [[ "$MEMORIES_DIR" != /* ]]; then
   MEMORIES_DIR="${REPO_ROOT}/${MEMORIES_DIR#./}"
 fi
-if [ -d "${MEMORIES_DIR}" ]; then
-  ILLEGAL_FILES=$(find "${MEMORIES_DIR}" -type f \( -name "*.db" -o -name "*.sqlite" -o -name "*.queue" \))
+AGENTS_DIR="${BRAINSOS_AGENTS_DIR:-${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}/agents}"
+SCAN_DIRS=()
+[ -d "${MEMORIES_DIR}" ] && SCAN_DIRS+=("${MEMORIES_DIR}")
+if [ -d "${AGENTS_DIR}" ]; then
+  while IFS= read -r _mem; do
+    [ -n "${_mem}" ] && SCAN_DIRS+=("${_mem}")
+  done < <(find "${AGENTS_DIR}" -mindepth 2 -maxdepth 2 -type d -name "memories" 2>/dev/null || true)
+fi
+
+if [ "${#SCAN_DIRS[@]}" -gt 0 ]; then
+  ILLEGAL_FILES=$(find "${SCAN_DIRS[@]}" -type f \( -name "*.db" -o -name "*.sqlite" -o -name "*.queue" \) 2>/dev/null || true)
   if [ -n "${ILLEGAL_FILES}" ]; then
     log_error "Rule 1 Violation: Found illegal queue database file in /memories:"
     echo "${ILLEGAL_FILES}"

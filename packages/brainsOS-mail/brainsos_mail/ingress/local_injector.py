@@ -57,6 +57,8 @@ class LocalMailInjector:
             self.port,
         )
 
+        # Return bool rather than raising on SMTP errors so SqsIngressConsumer leaves
+        # the message in SQS for automatic visibility-timeout retry.
         try:
             with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as smtp:
                 if self.username and self.password:

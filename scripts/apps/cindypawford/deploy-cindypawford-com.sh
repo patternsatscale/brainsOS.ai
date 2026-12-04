@@ -6,17 +6,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 ROOT_DIR="${REPO_ROOT}"
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${ROOT_DIR}/data}"
@@ -45,6 +42,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --stage)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "[ERROR] --stage requires a deployment stage name." >&2
+        exit 1
+      fi
       STAGE="$2"
       shift 2
       ;;
@@ -86,7 +87,7 @@ mkdir -p "${BUILD_DIR}"
 
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --exclude '.git' "${SITE_DIR}/" "${BUILD_DIR}/"
-else
+elif [ -n "$(ls -A "${SITE_DIR}" 2>/dev/null)" ]; then
   cp -R "${SITE_DIR}/." "${BUILD_DIR}/"
   rm -rf "${BUILD_DIR}/.git"
 fi

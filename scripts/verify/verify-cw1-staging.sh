@@ -7,17 +7,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
 fi
 ROOT_DIR="${REPO_ROOT}"
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${ROOT_DIR}/data}"
@@ -58,8 +52,9 @@ assert_output_contains() {
   shift 2
   echo -n "  [TEST] ${desc}... "
   local out
-  out=$("$@")
-  if echo "${out}" | grep "${expected}" >/dev/null; then
+  # `|| true` prevents `set -e` from aborting the harness before `FAIL` increments
+  out=$("$@" 2>&1 || true)
+  if printf '%s\n' "${out}" | grep -qF "${expected}"; then
     echo "PASS"
     PASS=$((PASS + 1))
   else
@@ -74,8 +69,8 @@ assert_output_not_contains() {
   shift 2
   echo -n "  [TEST] ${desc}... "
   local out
-  out=$("$@")
-  if echo "${out}" | grep "${unexpected}" >/dev/null; then
+  out=$("$@" 2>&1 || true)
+  if printf '%s\n' "${out}" | grep -qF "${unexpected}"; then
     echo "FAIL (expected NOT to contain '${unexpected}')"
     FAIL=$((FAIL + 1))
   else
@@ -105,9 +100,9 @@ assert_output_not_contains \
   cat "${ROOT_DIR}/docker/compose/compose.agents.yml"
 
 assert_output_contains \
-  "Agent container mounts ONLY site to /app/html" \
-  "./data/agent_apps/cindypawford/site:/app/html" \
-  cat "${ROOT_DIR}/docker/compose/compose.agents.yml"
+  "Agent manifest mounts ONLY site canvas to /app/html" \
+  'canvas_mount: "/app/html"' \
+  cat "${ROOT_DIR}/config/default_settings/agents.yaml"
 
 # ------------------------------------------------------------------------------
 # 2. SST Ion Infrastructure Scaffold (CW1-2 & CW1-4)
@@ -181,28 +176,28 @@ echo "--- 4. Suggestion & Voting Logic ---"
 assert_success \
   "API handlers export topSuggestions, suggest, and vote" \
   node -e '
-    const api = require("fs").readFileSync("'${INFRA_DIR}'/src/api.ts", "utf8");
+    const api = require("fs").readFileSync(process.argv[1] + "/src/api.ts", "utf8");
     if (!api.includes("export async function topSuggestions")) process.exit(1);
     if (!api.includes("export async function suggest")) process.exit(1);
     if (!api.includes("export async function vote")) process.exit(1);
     process.exit(0);
-  '
+  ' "${INFRA_DIR}"
 
 assert_success \
   "API enforces 140 character limit on suggestions" \
   node -e '
-    const api = require("fs").readFileSync("'${INFRA_DIR}'/src/api.ts", "utf8");
+    const api = require("fs").readFileSync(process.argv[1] + "/src/api.ts", "utf8");
     if (!api.includes("140")) process.exit(1);
     process.exit(0);
-  '
+  ' "${INFRA_DIR}"
 
 assert_success \
   "API rejects spam and profanity" \
   node -e '
-    const api = require("fs").readFileSync("'${INFRA_DIR}'/src/api.ts", "utf8");
+    const api = require("fs").readFileSync(process.argv[1] + "/src/api.ts", "utf8");
     if (!api.includes("isProfaneOrSpam")) process.exit(1);
     process.exit(0);
-  '
+  ' "${INFRA_DIR}"
 
 # ------------------------------------------------------------------------------
 # 5. Deployment & Rollback Tooling (CW1-5)

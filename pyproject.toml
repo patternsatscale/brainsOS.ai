@@ -3,6 +3,8 @@ target-version = "py310"
 line-length = 120
 
 [tool.ruff.lint]
+# E/W = pycodestyle style/warnings, F = Pyflakes bugs/unused symbols, I = isort import ordering.
+# E501 (line length) is left to the formatter so long SQL/URL/shell literals are not awkwardly wrapped.
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
 
@@ -12,6 +14,7 @@ python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 asyncio_mode = "auto"
+# Verification taxonomy: tier1 (unit/contract), tier2 (edge/negative), tier3 (pairwise), tier4 (E2E).
 markers = [
     "e2e: End-to-end verification tests",
     "tier1: Feature-level functional and security contract tests",
@@ -29,7 +32,8 @@ disallow_untyped_defs = false
 ignore_missing_imports = true
 disable_error_code = ["attr-defined"]
 
+# Silence missing/untyped third-party `mcp` SDK stubs only; keep our own `brainsos_mcp.*` type-checked.
 [[tool.mypy.overrides]]
-module = ["mcp.*", "brainsos_mcp.*"]
+module = ["mcp.*"]
 ignore_missing_imports = true
 ignore_errors = true

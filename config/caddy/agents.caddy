@@ -1,7 +1,0 @@
-# ==============================================================================
-# brainsOS: Ingress Reverse Proxy Routes for Agent Fleets (Deprecated)
-# Under the shared stateless runner architecture (Rule 9 / Ticket 183), individual
-# agents do not run in dedicated containers or expose dedicated dashboard ports.
-# Cognitive turns execute via the shared stateless runner (runner-hermes:8642)
-# and inbound communications route asynchronously via SOGo Webmail & mailboxes.
-# ==============================================================================

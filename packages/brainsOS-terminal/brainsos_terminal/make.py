@@ -9,6 +9,8 @@ import sys
 
 def find_system_make() -> str:
     """Find the real underlying make binary, skipping the wrapper itself."""
+    # Because this package installs a console script named `make`, calling bare
+    # "make" via PATH could recurse infinitely. Resolve symlinks to skip ourselves.
     current_exe = os.path.realpath(sys.argv[0])
     # Common system locations
     for standard_path in ("/usr/bin/make", "/bin/make", "/opt/homebrew/bin/make"):
@@ -49,6 +51,8 @@ def execute_make(real_make: str, args: list[str]) -> None:
     """Execute make with given arguments, replacing the current process."""
     cmd = [real_make, *args]
     try:
+        # `os.execv` replaces this Python process image directly with `make`
+        # (preserving PID, TTY, signals, and exit code) rather than spawning a child.
         os.execv(real_make, cmd)
     except OSError:
         res = subprocess.run(cmd)
@@ -75,7 +79,8 @@ def main() -> None:
 
     # 2. Local Makefile exists in current working directory
     if has_local_makefile:
-        # If target can be run by local Makefile, let it run
+        # `make -q` (question mode) asks GNU Make whether the target exists and
+        # is up-to-date without running recipes; exit code 0 means local handles it.
         dry_run = subprocess.run(
             [real_make, "-q", *args],
             stdout=subprocess.DEVNULL,

@@ -75,7 +75,12 @@ def _normalize_repo_slug(raw: str) -> str:
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True for loopback, private, link-local, IMDSv4/IPv6, ULA, Docker bridge, multicast, or CGNAT IPs."""
+    """Return True for loopback, private, link-local, IMDSv4/IPv6, ULA, Docker bridge, multicast, or CGNAT IPs.
+
+    Attackers often disguise internal IPs (like 127.0.0.1 or cloud metadata 169.254.169.254)
+    inside IPv6 transition tunnels (IPv4-mapped ::ffff:127.0.0.1, 6to4, or Teredo).
+    Unwrapping those tunnels before checking ensures internal addresses cannot slip past.
+    """
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
             return _is_forbidden_ip(ip_obj.ipv4_mapped)
@@ -201,7 +206,15 @@ def _parse_approle_env_file(path: str) -> Tuple[str, str]:
 
 
 class OpenBaoEgressAddon:
-    """In-memory OpenBao AppRole credential injector & SSRF firewall addon."""
+    """In-memory OpenBao AppRole credential injector & SSRF firewall addon.
+
+    Defense-in-depth SSRF checks run at three lifecycle stages so DNS rebinding cannot slip through:
+      1. `http_connect`: validates target host/DNS before establishing an HTTPS CONNECT tunnel.
+      2. `server_connect`: re-checks target address before opening the upstream TCP socket.
+      3. `server_connected`: verifies the actual connected socket `peername` IP against
+         forbidden ranges (loopback, RFC1918, link-local, IMDSv4 169.254.169.254,
+         IMDSv6 fd00:ec2::254, CGNAT 100.64.0.0/10, Docker bridge 172.16.0.0/12).
+    """
 
     def __init__(self) -> None:
         self.openbao_addr = (os.environ.get("OPENBAO_ADDR") or "").strip().rstrip("/")
@@ -384,6 +397,9 @@ class OpenBaoEgressAddon:
         return None
 
     def _verify_tls_and_sni(self, flow: http.HTTPFlow) -> Optional[str]:
+        # Reject plaintext HTTP (downgrade attack) and require TLS SNI to match both the
+        # request host and pretty_host so domain-fronting or spoofed Host headers cannot
+        # trick the proxy into injecting Provider A's token on a connection to Provider B.
         if (getattr(flow.request, "scheme", "") or "").lower() != "https":
             return "Credential injection requires verified HTTPS scheme"
         req_host = (getattr(flow.request, "host", None) or "").strip().lower()
@@ -426,6 +442,8 @@ class OpenBaoEgressAddon:
     def _verify_hmac_token_claims(
         self, token: str, expected_tenant: Optional[str] = None
     ) -> Optional[Tuple[str, Optional[Set[str]]]]:
+        # Verify signed per-run proxy tokens (`v2.<b64url-json>.<hmac>` or legacy `v1.<tenant>.<exp>.<hmac>`).
+        # hmac.compare_digest compares every byte in constant time to defeat timing side-channel attacks.
         secret = self._proxy_secret()
         if not secret:
             return None
@@ -443,9 +461,10 @@ class OpenBaoEgressAddon:
             if not hmac.compare_digest(sig_hex, expected_sig):
                 return None
             try:
+                # Re-add stripped base64url '=' padding before decoding the JSON claims payload.
                 padded = payload_b64 + ("=" * (-len(payload_b64) % 4))
                 payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-            except Exception:
+            except (ValueError, UnicodeDecodeError):
                 return None
             if not isinstance(payload, dict):
                 return None
@@ -494,11 +513,8 @@ class OpenBaoEgressAddon:
             return None
         return tenant, None
 
-    def _verify_hmac_token(self, token: str, expected_tenant: Optional[str] = None) -> Optional[str]:
-        res = self._verify_hmac_token_claims(token, expected_tenant=expected_tenant)
-        return res[0] if res is not None else None
-
     def _verify_proxy_token_claims(self, raw_header: str) -> Optional[Tuple[str, Optional[Set[str]]]]:
+        # Accept either `Bearer <token>` or HTTP `Basic base64(<tenant>:<token>)` from HTTPS_PROXY clients.
         header = (raw_header or "").strip()
         if not header:
             return None
@@ -517,7 +533,7 @@ class OpenBaoEgressAddon:
             b64_part = header[6:].strip()
             try:
                 decoded = base64.b64decode(b64_part, validate=True).decode("utf-8")
-            except Exception:
+            except (ValueError, UnicodeDecodeError):
                 return None
             if ":" not in decoded:
                 return None
@@ -530,12 +546,10 @@ class OpenBaoEgressAddon:
 
         return None
 
-    def _verify_proxy_token(self, raw_header: str) -> Optional[str]:
-        res = self._verify_proxy_token_claims(raw_header)
-        return res[0] if res is not None else None
-
     @staticmethod
     def _strip_proxy_auth(flow: http.HTTPFlow) -> str:
+        # Remove Proxy-Authorization before forwarding upstream so internal runner
+        # proxy tokens are never leaked to GitHub, Tavily, Firecrawl, or other APIs.
         headers = getattr(flow.request, "headers", None)
         if headers is None:
             return ""
@@ -825,38 +839,38 @@ class OpenBaoEgressAddon:
             flow.request.headers[header_name] = fmt.format(val=secret_val)
 
         # Tavily uses Authorization: Bearer; scrub any api_key from JSON body so mitmweb never retains raw secrets
-        if host == "api.tavily.com" and getattr(flow.request, "content", None):
-            try:
-                body_json = json.loads(flow.request.content.decode("utf-8"))
-                if isinstance(body_json, dict) and "api_key" in body_json:
-                    body_json.pop("api_key", None)
-                    serialized = json.dumps(body_json)
-                    if callable(getattr(flow.request, "set_text", None)):
-                        flow.request.set_text(serialized)
-                    else:
-                        flow.request.content = serialized.encode("utf-8")
-            except Exception:
-                pass
+        if host == "api.tavily.com":
+            self._scrub_tavily_api_key(flow)
+
+    @staticmethod
+    def _scrub_tavily_api_key(flow: http.HTTPFlow) -> None:
+        """Remove any JSON `api_key` field from Tavily requests before forwarding or storing in mitmweb."""
+        content = getattr(flow.request, "content", None)
+        if not content:
+            return
+        try:
+            body_json = json.loads(content.decode("utf-8"))
+            if isinstance(body_json, dict) and "api_key" in body_json:
+                body_json.pop("api_key", None)
+                serialized = json.dumps(body_json)
+                if callable(getattr(flow.request, "set_text", None)):
+                    flow.request.set_text(serialized)
+                else:
+                    flow.request.content = serialized.encode("utf-8")
+        except (ValueError, UnicodeDecodeError, TypeError):
+            pass
 
     def _redact_headers(self, flow: http.HTTPFlow) -> None:
+        # Overwrite injected upstream credentials with REDACTED_MARKER and scrub Tavily body keys
+        # once the response/error arrives so mitmweb's flow history never exposes raw API secrets.
         host = (getattr(flow.request, "pretty_host", None) or getattr(flow.request, "host", None) or "").strip().lower()
         if host not in CREDENTIAL_HOSTS:
             return
         for hdr in SENSITIVE_HEADERS:
             if hdr in flow.request.headers:
                 flow.request.headers[hdr] = REDACTED_MARKER
-        if host == "api.tavily.com" and getattr(flow.request, "content", None):
-            try:
-                body_json = json.loads(flow.request.content.decode("utf-8"))
-                if isinstance(body_json, dict) and "api_key" in body_json:
-                    body_json.pop("api_key", None)
-                    serialized = json.dumps(body_json)
-                    if callable(getattr(flow.request, "set_text", None)):
-                        flow.request.set_text(serialized)
-                    else:
-                        flow.request.content = serialized.encode("utf-8")
-            except Exception:
-                pass
+        if host == "api.tavily.com":
+            self._scrub_tavily_api_key(flow)
 
     def response(self, flow: http.HTTPFlow) -> None:
         self._redact_headers(flow)

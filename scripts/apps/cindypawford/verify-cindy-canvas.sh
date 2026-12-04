@@ -6,31 +6,28 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+# Why: Single-file pytest sandboxes copy scripts without `scripts/lib/`; fall back
+# cleanly when `common.sh` is absent and validate the 3-level REPO_ROOT assumption.
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 cd "${REPO_ROOT}"
@@ -47,7 +44,16 @@ elif [ -f .env.example ]; then
 fi
 
 AGENT_ID="${AGENT_ID:-bawtford}"
-CONTAINER="brainsos-agent-${AGENT_ID}"
+MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
+[ -f "${MANIFEST_FILE}" ] || MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
+
+RUNNER_SERVICE="runner-hermes"
+CONTAINER="brainsos-agent-runner-hermes"
+if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qw "brainsos-agent-${AGENT_ID}"; then
+  RUNNER_SERVICE="agent-${AGENT_ID}"
+  CONTAINER="brainsos-agent-${AGENT_ID}"
+fi
+
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}"
 AGENT_DIR="${DATA_ROOT}/agents/${AGENT_ID}"
 if [ ! -d "${AGENT_DIR}" ] && [ -d "${REPO_ROOT}/data/agents/${AGENT_ID}" ]; then
@@ -79,17 +85,15 @@ log_info "  Running Cindy Pawford Canvas Isolation Verification (CW-0A.1)  "
 log_info "================================================================="
 
 # ------------------------------------------------------------------------------
-# Step 1: Manifest Synchronization & Compose Topology Drift Check
+# Step 1: Declarative Manifest & Compose Topology Check
 # ------------------------------------------------------------------------------
-log_info "Step 1: Validating fleet manifest synchronization & compose topology..."
+log_info "Step 1: Validating declarative fleet manifest & compose topology..."
 
-if [ ! -x "${REPO_ROOT}/scripts/control/sync-agents.sh" ]; then
-  log_error "scripts/control/sync-agents.sh is missing or not executable."
+[ -f "${MANIFEST_FILE}" ] || {
+  log_error "Missing declarative agents manifest (${MANIFEST_FILE})."
   exit 1
-fi
-
-"${REPO_ROOT}/scripts/control/sync-agents.sh" --check
-log_success "Fleet manifest drift check passed (config/agents.yaml is 100% in sync)."
+}
+log_success "Declarative manifest verified (${MANIFEST_FILE})."
 
 docker compose config -q
 log_success "Docker Compose topology syntax validated successfully."
@@ -97,11 +101,11 @@ log_success "Docker Compose topology syntax validated successfully."
 # ------------------------------------------------------------------------------
 # Step 2: Ensure Container is Running
 # ------------------------------------------------------------------------------
-log_info "Step 2: Checking agent container status..."
+log_info "Step 2: Checking runner container status..."
 
 if ! docker ps --format '{{.Names}}' | grep -qw "${CONTAINER}"; then
-  log_info "Starting agent container '${CONTAINER}'..."
-  docker compose up -d "agent-${AGENT_ID}"
+  log_info "Starting runner container '${CONTAINER}' (${RUNNER_SERVICE})..."
+  docker compose up -d "${RUNNER_SERVICE}"
   sleep 3
 fi
 
@@ -217,8 +221,9 @@ else
   exit 1
 fi
 
-# Check git status inside /app/html
-GIT_STATUS=$(docker exec "${CONTAINER}" bash -c "cd /app/html && git status --short" 2>&1)
+# Check git status inside /app/html (confirms /app/html is a valid git repo with
+# safe.directory configured; stdout is silenced while `set -e` aborts on error).
+docker exec "${CONTAINER}" bash -c "cd /app/html && git status --short" >/dev/null
 log_success "Container 'git status' inside /app/html executed successfully."
 
 # ------------------------------------------------------------------------------
@@ -234,7 +239,9 @@ if [ -n "${ENV_TOKENS}" ]; then
 fi
 log_success "Zero ambient GitHub secrets detected in container environment."
 
-# Verify gh auth status (via in-transit proxy or direct)
+# Verify gh auth status (via in-transit proxy or direct).
+# Why: Under Rule 10, the container holds zero real GitHub tokens; `GH_TOKEN=in-transit-placeholder`
+# satisfies `gh`'s local presence check while the outbound HTTPS proxy injects the real token in transit.
 AUTH_OUTPUT=$(docker exec -u hermes -e GH_TOKEN=in-transit-placeholder "${CONTAINER}" bash -c "gh auth status" 2>&1 || true)
 if echo "${AUTH_OUTPUT}" | grep -qi -E "Logged in to (github\.com|github-proxy\.brainsos\.local)"; then
   log_success "Verified 'gh auth status' inside container: authenticated via in-transit relay."

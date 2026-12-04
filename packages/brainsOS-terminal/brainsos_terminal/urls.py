@@ -1,9 +1,14 @@
 """Service URL and Credential Directory."""
 
+from __future__ import annotations
+
 import os
 from typing import Dict, List, Mapping, Optional
 
 
+# Intentionally mirrors `brainsos_telemetry.tracing.resolve_active_backends` using
+# Python's standard library alone: `brainsOS-terminal` declares `dependencies = []`
+# in pyproject.toml so the CLI installs inside minimal containers with zero extra packages.
 def _resolve_telemetry_backends(env: Mapping[str, str]) -> tuple[bool, bool]:
     """Resolve ``(lens_active, langfuse_active)`` from ``env`` without extra runtime dependencies."""
     disabled = {"false", "0", "no", "off", "disabled"}
@@ -193,7 +198,8 @@ def format_urls_directory(env: Optional[Dict[str, str]] = None) -> str:
     return "\n".join(lines)
 
 
-def main():
+def main() -> None:
+    """Print the formatted platform service directory to stdout."""
     print(format_urls_directory())
 
 

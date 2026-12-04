@@ -13,24 +13,28 @@
 #      the active LiteLLM key owner so gateway spend records match OTLP LLM spans.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: test_ticket407_hardening.py copies setup-lens.sh alone into tmp_path.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || cd "${SCRIPT_DIR}/../.." && pwd)}"
 fi
 cd "${REPO_ROOT}"
 
@@ -46,6 +50,7 @@ fi
 ACTION="${1:-setup}"
 
 load_env() {
+  # set -a exports sourced variables so child commands (docker compose, python3) inherit them.
   set -a
   # shellcheck disable=SC1090
   . "${ENV_FILE}"
@@ -132,6 +137,8 @@ provision_clickhouse_lens() {
       needs_recreate=true
     elif ! docker exec "${ch_container}" test -f /etc/clickhouse-server/config.d/lens-keeper.xml 2>/dev/null; then
       needs_recreate=true
+    elif ! docker exec "${ch_container}" test -f /etc/clickhouse-server/config.d/low-memory.xml 2>/dev/null; then
+      needs_recreate=true
     elif ! docker exec "${ch_container}" grep -q "<access_management>1</access_management>" /etc/clickhouse-server/users.d/default-user.xml 2>/dev/null; then
       needs_recreate=true
     fi
@@ -156,7 +163,8 @@ provision_clickhouse_lens() {
     return 1
   fi
 
-  # Provision isolated `lens` database and `lens` user via stdin without exposing passwords on CLI
+  # Provision isolated `lens` database and `lens` user via stdin without exposing passwords on CLI.
+  # Single-quoted 'PY' prevents Bash from expanding $ inside Python.
   local lens_db="${LENS_CLICKHOUSE_DB:-lens}"
   local lens_user="${LENS_CLICKHOUSE_USER:-lens}"
 
@@ -188,6 +196,21 @@ PY
   fi
 
   log_success "ClickHouse KeeperMap & isolated '${lens_db}' database/user ready (Langfuse 'default' DB untouched)."
+
+  # Disabling system.*_log in config/clickhouse/low-memory.xml only stops NEW writes;
+  # existing MergeTree log tables stay on disk/RAM until dropped. `SYNC` blocks until
+  # background storage cleanup finishes instead of deferring to async GC.
+  local stale_logs="trace_log text_log metric_log latency_log error_log asynchronous_metric_log query_thread_log query_views_log query_metric_log part_log session_log processors_profile_log opentelemetry_span_log asynchronous_insert_log backup_log s3queue_log blob_storage_log background_schedule_pool_log"
+  local stale_sql="" t
+  for t in ${stale_logs}; do
+    stale_sql="${stale_sql}SELECT concat('DROP TABLE IF EXISTS system.', name, ' SYNC;') FROM system.tables WHERE database = 'system' AND match(name, '^${t}(_[0-9]+)?\$') AND engine LIKE '%MergeTree';"
+  done
+  # Superseded query_log_N tables left behind when query_log's engine/TTL changed.
+  stale_sql="${stale_sql}SELECT concat('DROP TABLE IF EXISTS system.', name, ' SYNC;') FROM system.tables WHERE database = 'system' AND match(name, '^query_log_[0-9]+\$') AND engine LIKE '%MergeTree';"
+  docker exec -i "${ch_container}" sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' <<< "${stale_sql}" 2>/dev/null \
+    | docker exec -i "${ch_container}" sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' >/dev/null 2>&1 \
+    && log_success "Pruned disabled ClickHouse diagnostic system-log tables (low-memory profile)." \
+    || log_warn "Could not prune ClickHouse diagnostic system-log tables (non-fatal)."
 }
 
 lens_http_request() {
@@ -269,20 +292,11 @@ validate_existing_tracing_key() {
   local key="${1:-}"
   [ -z "${key}" ] && return 1
   local code="000"
-  local lens_port="${LENS_PORT:-4318}"
-  if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${lens_port}/health/live" >/dev/null 2>&1; then
-    code="$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 3 --max-time 5 \
-      -X POST "http://127.0.0.1:${lens_port}/v1/traces" \
-      -H "Authorization: Bearer ${key}" \
-      -H "Content-Type: application/json" \
-      -d '{"resourceSpans":[]}' 2>/dev/null || echo "000")"
-  else
-    code="$(docker exec brainsos-telemetry-lens curl -s -o /dev/null -w "%{http_code}" --connect-timeout 3 --max-time 5 \
-      -X POST "http://127.0.0.1:4318/v1/traces" \
-      -H "Authorization: Bearer ${key}" \
-      -H "Content-Type: application/json" \
-      -d '{"resourceSpans":[]}' 2>/dev/null || echo "000")"
-  fi
+  # Reuse lens_http_request (which handles host vs container loopback dispatch) and append HTTP code.
+  code="$(lens_http_request POST "/v1/traces" '{"resourceSpans":[]}' \
+    -o /dev/null -w "%{http_code}" \
+    -H "Authorization: Bearer ${key}" \
+    -H "Content-Type: application/json" 2>/dev/null || echo "000")"
   [ "${code}" = "200" ]
 }
 

@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main, rebrand-brainsos, brainsos]
 
+# Least-privilege GITHUB_TOKEN: read-only access to code and PR metadata.
 permissions:
   contents: read
   pull-requests: read
@@ -15,11 +16,14 @@ jobs:
     name: Test & Lint (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
+      # Keep running Python 3.11 even if 3.10 fails so we see all version-specific failures at once.
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11"]
 
     steps:
+      # Pin external actions by immutable 40-hex commit SHA (not mutable tags like @v4)
+      # to prevent upstream tag-hijacking supply-chain attacks.
       - name: Checkout Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

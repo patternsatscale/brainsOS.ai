@@ -29,10 +29,15 @@ ALLOWED_DOTFILES = {".gitkeep"}
 
 def resolve_safe_path(root_dir: str, rel_path: str) -> str:
     """Resolve target path via realpath + commonpath, rejecting symlinks and traversal."""
+    # Resolve both root and candidate with realpath() to expand '..' segments and symlinks
+    # before checking containment.
     real_root = os.path.realpath(root_dir)
     clean_rel = rel_path.strip().lstrip("/")
     candidate = os.path.join(real_root, clean_rel)
     real_path = os.path.realpath(candidate)
+    # Use commonpath() rather than str.startswith(): a prefix check can be fooled by
+    # sibling directories (e.g. '/memories_evil' starts with '/memories'), whereas
+    # commonpath compares whole directory components.
     if os.path.commonpath([real_root, real_path]) != real_root:
         raise ValueError(f"Access denied: path '{rel_path}' traverses outside memory root.")
     return real_path
@@ -45,6 +50,8 @@ def validate_purity(root_dir: str) -> tuple[bool, list[str]]:
     if not os.path.exists(real_root):
         return (True, [])
 
+    # followlinks=False stops os.walk from descending into symlinks (prevents infinite
+    # loops and directory escapes); Rule 1 permits only human-auditable Markdown (.md).
     for current_root, dirs, files in os.walk(real_root, followlinks=False):
         rel_dir = os.path.relpath(current_root, real_root)
 

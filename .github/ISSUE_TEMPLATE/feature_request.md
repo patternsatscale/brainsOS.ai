@@ -12,8 +12,8 @@ assignees: []
 ## 2. Proposed Solution & Architectural Plane
 <!-- How should this be implemented? Which plane in the BRAINS L1–L7 architecture does this touch? -->
 - [ ] **L7: Communications & Operator IDE** (Caddy, SOGo, Signal, code-server)
-- [ ] **L6: Agent Core Units & Fleet** (`config/agents.yaml`, personas, sub-agents)
-- [ ] **L5: Memory Plane & Tool Sandbox** (`packages/titan_memory`, OKF, workspaces)
+- [ ] **L6: Agent Core Units & Fleet** (`config/default_settings/agents.yaml`, personas, sub-agents)
+- [ ] **L5: Memory Plane & Tool Sandbox** (`packages/brainsOS-memory`, OKF, workspaces)
 - [ ] **L4: Routing & Security Control Plane** (LiteLLM, mitmproxy, PostgreSQL)
 - [ ] **L3: Inference Plane** (Ollama, vLLM, host loopback models)
 - [ ] **L2: Virtualization & Isolated Networks** (Docker Compose, bridge networks)

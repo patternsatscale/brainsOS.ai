@@ -5,33 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .config import find_repo_root as _find_repo_root
+
 
 class SoulNotFoundError(FileNotFoundError):
     """Raised when an agent soul cannot be resolved in data/souls/ or config/default_souls/."""
 
     pass
-
-
-def _find_repo_root(start: Path | None = None) -> Path:
-    """Discovers the root directory of the repository or appliance installation."""
-    if "BRAINSOS_ROOT" in os.environ:
-        return Path(os.environ["BRAINSOS_ROOT"]).resolve()
-
-    # Try upward traversal from start path or caller module
-    search_starts = [start] if start else [Path.cwd(), Path(__file__).resolve().parent]
-    for cur in search_starts:
-        if cur is None:
-            continue
-        cur = cur.resolve()
-        for parent in [cur, *cur.parents]:
-            if (
-                (parent / "config" / "default_souls").is_dir()
-                or (parent / "config" / "default_settings").is_dir()
-                or (parent / ".git").exists()
-            ):
-                return parent
-
-    return Path.cwd().resolve()
 
 
 def normalize_soul_name(soul_name: str | Path) -> str:
@@ -93,6 +73,7 @@ def get_soul_path(soul_name: str | Path, base_dir: Path | str | None = None) -> 
         agents_dir = (base / "data" / "agents").resolve()
 
     # Check if soul_name is already a direct existing file path
+    # st_size > 0 skips empty placeholder files so fallback continues to a populated seed.
     p = Path(soul_name)
     if p.is_file() and p.stat().st_size > 0:
         return p.resolve()
@@ -102,39 +83,50 @@ def get_soul_path(soul_name: str | Path, base_dir: Path | str | None = None) -> 
     normalized = normalize_soul_name(soul_name)
     filename = f"{normalized}.md"
 
-    # 1. Check agent-centric SOUL.md or subagent in data/agents/
+    # Rule 12 sub-agent persona isolation & cascading override order:
+    # Dot-namespaced names (<agent_id>.<subagent_id>) isolate execution sub-agents from
+    # conversational personas so roleplay banter never leaks into generated code.
+    # Live data/ overrides are checked before repo config/default_* seeds.
+    checked_paths: list[Path] = []
     if "." in normalized:
         agent_id, sub_id = normalized.split(".", 1)
         sub_soul = agents_dir / agent_id / "subagents" / f"{sub_id}.md"
+        checked_paths.append(sub_soul)
         if sub_soul.is_file() and sub_soul.stat().st_size > 0:
             return sub_soul.resolve()
         default_sub_soul = base / "config" / "default_agents" / agent_id / "subagents" / f"{sub_id}.md"
+        checked_paths.append(default_sub_soul)
         if default_sub_soul.is_file() and default_sub_soul.stat().st_size > 0:
             return default_sub_soul.resolve()
     else:
         agent_soul = agents_dir / normalized / "SOUL.md"
+        checked_paths.append(agent_soul)
         if agent_soul.is_file() and agent_soul.stat().st_size > 0:
             return agent_soul.resolve()
 
         # 2. Check baseline default soul in config/default_agents/{normalized}/SOUL.md
         default_agent_soul = base / "config" / "default_agents" / normalized / "SOUL.md"
+        checked_paths.append(default_agent_soul)
         if default_agent_soul.is_file() and default_agent_soul.stat().st_size > 0:
             return default_agent_soul.resolve()
 
     # 3. Check live custom soul override in data/souls/
     live_path = souls_dir / filename
+    checked_paths.append(live_path)
     if live_path.is_file() and live_path.stat().st_size > 0:
         return live_path.resolve()
 
     # 4. Check baseline default soul in config/default_souls/
     default_path = default_souls_dir / filename
+    checked_paths.append(default_path)
     if default_path.is_file() and default_path.stat().st_size > 0:
         return default_path.resolve()
 
-    # 5. Not found in either location
+    # 5. Not found in any location
+    checked_str = ", ".join(f"'{path}'" for path in checked_paths)
     raise SoulNotFoundError(
         f"Soul '{soul_name}' could not be resolved in /data/souls/ or config/default_souls/ "
-        f"(checked '{agent_soul}', '{live_path}', and '{default_path}')"
+        f"(checked {checked_str})"
     )
 
 

@@ -1,3 +1,10 @@
+# ==============================================================================
+# brainsOS: Zero-Secret L7 Sandbox Gateway (AGENTS.md Rule 2)
+# Containers on `brainsos-sandbox-net` resolve the Docker DNS aliases `litellm`
+# and `lens` to THIS Caddy container rather than the real backend containers.
+# That prevents sandboxed agents from reaching LiteLLM admin/key/UI routes or
+# querying Lens telemetry while keeping zero secrets inside the gateway.
+# ==============================================================================
 {
 	admin off
 	auto_https off
@@ -16,6 +23,8 @@
 	}
 	handle @inference_post {
 		reverse_proxy {$LITELLM_UPSTREAM:litellm:4000} {
+			# flush_interval -1 disables response buffering so Server-Sent Events (SSE)
+			# stream tokens back to the agent immediately instead of stalling until EOF.
 			flush_interval -1
 		}
 	}
@@ -28,6 +37,7 @@
 		reverse_proxy {$LITELLM_UPSTREAM:litellm:4000}
 	}
 
+	# Fail-closed catch-all: block /key/*, /user/*, /config/*, /ui/*, and all other admin endpoints.
 	handle {
 		respond "403 Forbidden: endpoint not allowlisted on sandbox-gateway" 403
 	}
@@ -39,6 +49,7 @@
 		format console
 	}
 
+	# Write-only OTLP ingestion: sandboxes may push telemetry spans/logs, never read them back.
 	@otlp_ingest {
 		method POST
 		path /v1/traces /v1/logs

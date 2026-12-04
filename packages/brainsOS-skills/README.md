@@ -9,11 +9,12 @@ It programmatically codifies, discovers, validates, and renders agent skills and
 ## 📦 Features
 
 - **Standardized Skill Schema**: Pydantic models for frontmatter metadata, triggers, procedural steps, and execution guidelines.
-- **Canonical Planning Protocols**:
-  - `plan`: Core Strategic Planning & 3-Step GitHub Epic Management ([`PLANNING.md`](../../PLANNING.md)).
-  - `plan-design`: UI/UX Prototyping, Design Tokens & Live Mockup Alignment Protocol.
-  - `plan-pr`: Developer Advocacy, Public Copy, Milestone Goals & README Positioning ("The PR Guy").
-  - `agents-discipline`: Operational guardrails, zero-trust rules (Rules 1–14), and pre-commit review gates ([`AGENTS.md`](../../AGENTS.md)).
+- **Canonical Bundled Skills (`brainsos_skills/bundled/`)**:
+  - `plan`: Master planning router (`/plan`) dispatching to specialized planners ([`PLANNING.md`](../../PLANNING.md)).
+  - `plan.epics`: Strategic planning, 3-step GitHub Epic decomposition, and two-repository routing.
+  - `plan.ux`: UI/UX Prototyping, Design Tokens & Live Mockup Alignment Protocol.
+  - `plan.copy`: Developer Advocacy, Public Copy, Milestone Goals & README Positioning ("The PR Guy").
+  - `launch-fleet`: Bulk provisioning and lifecycle management of single-tenant EC2 appliance fleets.
 - **Multi-Runtime Exporting**:
   - Export to Antigravity Workspace Skills (`.agents/skills/`).
   - Render prompt injections for autonomous runners (`packages/brainsOS-runner`).
@@ -35,7 +36,7 @@ registry = SkillRegistry()
 load_bundled_skills(registry)
 
 # Retrieve a specialized planning skill
-design_skill = registry.get("plan-design")
+design_skill = registry.get("plan.ux")
 print(design_skill.name)
 print(design_skill.description)
 

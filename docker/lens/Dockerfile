@@ -45,6 +45,8 @@ COPY --from=source /lens-src/src/agent-chat/ ./
 RUN npm run build && npm prune --omit=dev --ignore-scripts && npm prune --prefix ../agent --omit=dev --ignore-scripts && \
     rm -f dist/*.test.js dist/*.test.d.ts dist/connectors/slack/*.test.js dist/connectors/slack/*.test.d.ts ../agent/dist/*.test.js ../agent/dist/*.test.d.ts
 
+# Stage 3: Compile Rust binaries and the C seccomp policy in a separate builder stage
+# so Rust/C/Node toolchains never end up in the final runtime container image.
 FROM $LENS_BUILD_IMAGE AS builder
 ARG CARGO_BUILD_JOBS=8
 RUN apk add --no-cache rust build-base cmake perl pkgconf openssl-dev libseccomp-dev python-3.13 jq git
@@ -60,9 +62,11 @@ RUN cargo build --locked --release -p litellm-lens
 RUN TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     LENS_PROFILE_MODEL_CACHE=/opt/lens-profile-model cargo run --locked --release -p lens-profiles --example resource_probe -- 1
 RUN cargo build --locked --release -p lens-migrate
+# Compile the C seccomp filter (`python.seccomp`) that restricts syscalls inside Lens's Python sandbox.
 RUN cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror crates/lens/sandbox/python_policy.c -lseccomp -o /tmp/python-policy && \
     /tmp/python-policy /tmp/python.seccomp
 
+# Stage 4: Minimal Chainguard/Wolfi runtime image running strictly as unprivileged UID/GID 65532.
 FROM $LENS_RUNTIME_IMAGE AS runtime
 ARG LENS_GIT_COMMIT
 ARG LENS_VERSION=0.5.2-${LENS_GIT_COMMIT}
@@ -80,6 +84,7 @@ COPY --from=agent-builder /app/agent/ /app/agent/
 COPY --from=agent-builder /app/agent-chat/ /app/agent-chat/
 COPY --from=source /lens-src/src/worker/crates/lens/sandbox/python_runtime.py /tmp/python_runtime.py
 RUN python3.13 -S /tmp/python_runtime.py /app/lens/python-runtime.json && rm /tmp/python_runtime.py
+# Drop privileges to the standard distroless non-root user (`65532:65532`).
 USER 65532:65532
 EXPOSE 4318
 HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=6 CMD curl --fail --silent http://127.0.0.1:4318/health/ready > /dev/null || exit 1

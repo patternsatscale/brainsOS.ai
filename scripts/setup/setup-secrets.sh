@@ -5,23 +5,26 @@
 # using integrated Raft storage under ${BRAINSOS_CONTROL_PLANE_DIR}/openbao.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || cd "${SCRIPT_DIR}/../.." && pwd)}"
 fi
 
 cd "${REPO_ROOT}"
@@ -46,6 +49,7 @@ done
 
 ENV_FILE="${BRAINSOS_ENV_FILE:-${REPO_ROOT}/.env}"
 if [ -f "${ENV_FILE}" ]; then
+  # set -a exports sourced variables so child commands (docker compose, python3) inherit them.
   set -a
   # shellcheck disable=SC1090
   . "${ENV_FILE}"
@@ -71,7 +75,8 @@ fi
 APPROLE_ENV="${APPROLE_DIR}/egress-approle.env"
 CONTAINER_NAME="brainsos-control-secrets"
 
-# Ensure externalized seal/token files never reside inside BRAINSOS_DATA_DIR
+# Ensure externalized seal/token files never reside inside BRAINSOS_DATA_DIR so an
+# unseal key and encrypted Raft data never travel together in data backups.
 DATA_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${DATA_DIR}")"
 for ext_path in "${SEAL_FILE}" "${WRITER_TOKEN_FILE}" "${OIDC_SYNC_TOKEN_FILE}"; do
   EXT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${ext_path}")"
@@ -91,6 +96,13 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -eq 0 ]; then
   chown -R 100:1000 "${OPENBAO_DIR}" "${OPENBAO_TLS_DIR}" 2>/dev/null || true
 fi
 
+# Track temp CA key at script scope so the EXIT/RETURN trap never hits an unbound
+# local variable if openssl fails or the script exits early under set -euo pipefail.
+_OPENBAO_TMP_CA_KEY=""
+_cleanup_openbao_tls() {
+  rm -f "${_OPENBAO_TMP_CA_KEY:-}" "${OPENBAO_TLS_DIR}/openbao.csr" "${OPENBAO_TLS_DIR}/openbao.ext" "${OPENBAO_TLS_DIR}/ca.srl"
+}
+
 ensure_openbao_tls() {
   local ca_crt="${OPENBAO_TLS_DIR}/ca.crt"
   local srv_crt="${OPENBAO_TLS_DIR}/openbao.crt"
@@ -99,9 +111,8 @@ ensure_openbao_tls() {
     return 0
   fi
 
-  local tmp_ca_key
-  tmp_ca_key="$(mktemp)"
-  trap 'rm -f "${tmp_ca_key}" "${OPENBAO_TLS_DIR}/openbao.csr" "${OPENBAO_TLS_DIR}/openbao.ext" "${OPENBAO_TLS_DIR}/ca.srl"' RETURN
+  _OPENBAO_TMP_CA_KEY="$(umask 077 && mktemp)"
+  trap _cleanup_openbao_tls EXIT RETURN
 
   local san_list="DNS:openbao,DNS:secrets,DNS:brainsos-openbao,DNS:brainsos-control-secrets,DNS:localhost,IP:127.0.0.1"
   for static_ip in "${OPENBAO_CONTROL_IP:-172.28.2.11}" "${OPENBAO_SECRETS_IP:-172.28.4.11}" "${OPENBAO_INGRESS_IP:-172.28.0.13}"; do
@@ -111,8 +122,8 @@ ensure_openbao_tls() {
   done
 
   if command -v openssl >/dev/null 2>&1; then
-    openssl genrsa -out "${tmp_ca_key}" 2048 >/dev/null 2>&1
-    openssl req -x509 -new -nodes -key "${tmp_ca_key}" -sha256 -days 3650 \
+    openssl genrsa -out "${_OPENBAO_TMP_CA_KEY}" 2048 >/dev/null 2>&1
+    openssl req -x509 -new -nodes -key "${_OPENBAO_TMP_CA_KEY}" -sha256 -days 3650 \
       -subj "/CN=brainsos-openbao-internal-ca" \
       -addext "basicConstraints=critical,CA:TRUE" \
       -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -129,7 +140,7 @@ extendedKeyUsage=serverAuth
 subjectAltName=${san_list}
 EOF
     openssl x509 -req -in "${OPENBAO_TLS_DIR}/openbao.csr" \
-      -CA "${ca_crt}" -CAkey "${tmp_ca_key}" -CAcreateserial \
+      -CA "${ca_crt}" -CAkey "${_OPENBAO_TMP_CA_KEY}" -CAcreateserial \
       -out "${srv_crt}" -days 3650 -sha256 \
       -extfile "${OPENBAO_TLS_DIR}/openbao.ext" >/dev/null 2>&1
   else
@@ -144,7 +155,9 @@ EOF
   else
     chmod 644 "${srv_key}"
   fi
-  rm -f "${tmp_ca_key}" "${OPENBAO_TLS_DIR}/openbao.csr" "${OPENBAO_TLS_DIR}/openbao.ext" "${OPENBAO_TLS_DIR}/ca.srl"
+  _cleanup_openbao_tls
+  trap - EXIT RETURN
+  _OPENBAO_TMP_CA_KEY=""
   log_success "Provisioned OpenBao internal TLS certificates in ${OPENBAO_TLS_DIR}."
 }
 
@@ -192,7 +205,20 @@ is_sealed() {
   docker exec "${CONTAINER_NAME}" sh -c 'BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao status -format=json || true' 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('sealed', True))" 2>/dev/null | grep -qi "true"
 }
 
-# Execute `bao` command inside container passing token strictly via stdin (zero docker exec -e argv exposure)
+# Read a single string field from a JSON file safely without leaking file handles.
+read_json_field() {
+  local json_file="$1"
+  local field="$2"
+  python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    val = json.load(fh).get(sys.argv[2])
+    print("" if val is None else val)
+' "${json_file}" "${field}" 2>/dev/null || true
+}
+
+# Execute `bao` inside the container, passing BAO_TOKEN strictly via stdin instead
+# of `-e` / CLI argv so tokens never appear in `/proc/<pid>/cmdline` or `ps aux`.
 bao_with_token() {
   local tok="$1"
   local cmd="$2"
@@ -226,15 +252,24 @@ os.chmod(path, 0o600)
 ROOT_TOKEN=""
 if [ -f "${LEGACY_SEAL_FILE}" ] && [ ! -f "${SEAL_FILE}" ]; then
   log_info "Migrating legacy OpenBao seal file outside ${DATA_DIR} to ${SEAL_FILE}..."
-  ROOT_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("root_token",""))' "${LEGACY_SEAL_FILE}" 2>/dev/null || true)
-  LEGACY_UNSEAL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("unseal_key",""))' "${LEGACY_SEAL_FILE}" 2>/dev/null || true)
+  ROOT_TOKEN="$(read_json_field "${LEGACY_SEAL_FILE}" "root_token")"
+  LEGACY_UNSEAL="$(read_json_field "${LEGACY_SEAL_FILE}" "unseal_key")"
   if [ -n "${LEGACY_UNSEAL}" ]; then
     write_secret_file_0600 "${SEAL_FILE}" "{\"unseal_key\": \"${LEGACY_UNSEAL}\"}"
   fi
   rm -f "${LEGACY_SEAL_FILE}"
 fi
 
+# OpenBao starts sealed (encrypted at rest). Initialize Raft once, persist only
+# the unseal key at 0600, and keep the root token strictly in memory until revoked.
 if ! is_initialized; then
+  if [ "${SYNC_OIDC_ONLY}" = true ]; then
+    # Never initialize from --sync-oidc: that path only syncs OIDC and exits, so the
+    # freshly minted root token would be discarded before KV/AppRole/OIDC/policies and
+    # the least-privilege tokens are provisioned (leaving OpenBao permanently bare).
+    log_warn "OpenBao is not initialized yet; skipping OIDC sync (run setup-secrets.sh without --sync-oidc first)."
+    exit 0
+  fi
   log_info "Initializing OpenBao Raft storage..."
   INIT_JSON=$(docker exec "${CONTAINER_NAME}" sh -c 'BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao operator init -key-shares=1 -key-threshold=1 -format=json')
   ROOT_TOKEN=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["root_token"])' <<< "${INIT_JSON}")
@@ -252,9 +287,44 @@ if is_sealed; then
     log_error "OpenBao is sealed and ${SEAL_FILE} is missing."
     exit 1
   fi
-  UNSEAL_KEY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["unseal_key"])' "${SEAL_FILE}")
+  UNSEAL_KEY="$(read_json_field "${SEAL_FILE}" "unseal_key")"
+  if [ -z "${UNSEAL_KEY}" ]; then
+    log_error "OpenBao seal file ${SEAL_FILE} is missing 'unseal_key'."
+    exit 1
+  fi
   printf '%s\n' "${UNSEAL_KEY}" | docker exec -i "${CONTAINER_NAME}" sh -c 'umask 077; IFS= read -r key || exit 1; BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt" bao operator unseal "$key"' >/dev/null
   log_success "OpenBao Raft store unsealed."
+fi
+
+# Self-heal: an initialized vault with no root token AND no least-privilege tokens was
+# never provisioned (e.g. initialized by a legacy --sync-oidc run). Mint a one-time root
+# token via the documented generate-root flow using the externalized unseal key; it is
+# revoked again at the end of provisioning below.
+regenerate_root_token() {
+  local key
+  key="$(read_json_field "${SEAL_FILE}" "unseal_key")"
+  [ -n "${key}" ] || return 1
+  printf '%s\n' "${key}" | docker exec -i "${CONTAINER_NAME}" sh -c '
+    umask 077; IFS= read -r key || exit 1
+    export BAO_ADDR="https://127.0.0.1:8200" BAO_CACERT="/openbao/tls/ca.crt"
+    bao operator generate-root -cancel >/dev/null 2>&1 || true
+    otp=$(bao operator generate-root -generate-otp) || exit 1
+    nonce=$(bao operator generate-root -init -otp="$otp" -format=json | sed -n "s/.*\"nonce\": *\"\([^\"]*\)\".*/\1/p")
+    [ -n "$nonce" ] || exit 1
+    enc=$(bao operator generate-root -nonce="$nonce" -format=json "$key" | sed -n "s/.*\"encoded_token\": *\"\([^\"]*\)\".*/\1/p")
+    [ -n "$enc" ] || exit 1
+    bao operator generate-root -decode="$enc" -otp="$otp"
+  ' 2>/dev/null | tr -d "[:space:]"
+}
+
+if [ "${SYNC_OIDC_ONLY}" != true ] && [ -z "${ROOT_TOKEN}" ] && [ ! -s "${WRITER_TOKEN_FILE}" ] && [ ! -s "${OIDC_SYNC_TOKEN_FILE}" ] && [ -f "${SEAL_FILE}" ]; then
+  log_warn "OpenBao is initialized but was never provisioned (no least-privilege tokens found); regenerating a one-time root token..."
+  ROOT_TOKEN="$(regenerate_root_token || true)"
+  if [ -n "${ROOT_TOKEN}" ]; then
+    log_success "Regenerated one-time OpenBao root token for provisioning (revoked after setup)."
+  else
+    log_error "Could not regenerate an OpenBao root token from ${SEAL_FILE}; secrets provisioning skipped."
+  fi
 fi
 
 # Configure Authentik OIDC auth backend & openbao-admin policy (#393)
@@ -323,7 +393,7 @@ if [ "${SYNC_OIDC_ONLY}" = true ]; then
     SYNC_TOK="$(tr -d '[:space:]' < "${OIDC_SYNC_TOKEN_FILE}")"
   fi
   if [ -z "${SYNC_TOK}" ] && [ -f "${SEAL_FILE}" ]; then
-    SYNC_TOK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("root_token",""))' "${SEAL_FILE}" 2>/dev/null || true)"
+    SYNC_TOK="$(read_json_field "${SEAL_FILE}" "root_token")"
   fi
   if [ -z "${SYNC_TOK}" ]; then
     log_warn "No OpenBao OIDC sync token available; skipping OIDC sync."
@@ -336,7 +406,7 @@ fi
 
 # Fallback if root_token was still present in SEAL_FILE from an unrevoked legacy setup
 if [ -z "${ROOT_TOKEN}" ] && [ -f "${SEAL_FILE}" ]; then
-  ROOT_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("root_token",""))' "${SEAL_FILE}" 2>/dev/null || true)
+  ROOT_TOKEN="$(read_json_field "${SEAL_FILE}" "root_token")"
 fi
 
 if [ -n "${ROOT_TOKEN}" ]; then
@@ -395,8 +465,12 @@ for k in keys:
 print(json.dumps(payload))
 ')
   if [ -n "${TOOLS_JSON:-}" ]; then
-    bao_with_token_stdin "${WRITER_TOKEN}" 'bao kv put secret/tools - >/dev/null' "${TOOLS_JSON}"
-    log_success "Seeded tool secrets (or placeholders) into OpenBao KV v2 (secret/tools)."
+    if bao_with_token "${WRITER_TOKEN}" 'bao kv get -format=json secret/tools >/dev/null 2>&1'; then
+      log_info "OpenBao KV v2 secret/tools already present; preserving existing tool secrets."
+    else
+      bao_with_token_stdin "${WRITER_TOKEN}" 'bao kv put secret/tools - >/dev/null' "${TOOLS_JSON}"
+      log_success "Seeded tool secrets (or placeholders) into OpenBao KV v2 (secret/tools)."
+    fi
   fi
 
   sync_openbao_oidc "${OIDC_SYNC_TOKEN}"

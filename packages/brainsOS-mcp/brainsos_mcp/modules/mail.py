@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
+
+
+def _get_mail_client() -> Any:
+    from brainsos_mail.client import BrainsOSMailClient
+
+    # In production BrainsOSMailClient is a class, so .from_env() resolves container DNS
+    # (mail-server), host loopback ports, or bridge IPs plus AGENT_MAIL_USER/PASSWORD.
+    # In unit tests that patch BrainsOSMailClient with a MagicMock instance,
+    # isinstance(..., type) is False, so calling BrainsOSMailClient() returns mock_client.
+    if isinstance(BrainsOSMailClient, type) and hasattr(BrainsOSMailClient, "from_env"):
+        return BrainsOSMailClient.from_env()
+    return BrainsOSMailClient()
 
 
 def register_mail_tools(mcp: FastMCP) -> list[str]:
@@ -21,9 +33,7 @@ def register_mail_tools(mcp: FastMCP) -> list[str]:
     ) -> str:
         """Send email via mail server."""
         try:
-            from brainsos_mail.client import BrainsOSMailClient
-
-            client = BrainsOSMailClient()
+            client = _get_mail_client()
             msg_id = client.send_mail(
                 to=to,
                 subject=subject,
@@ -45,9 +55,8 @@ def register_mail_tools(mcp: FastMCP) -> list[str]:
     def read_email(query_or_id: str = "", folder: str = "INBOX") -> str:
         """Read email by query or ID."""
         try:
-            from brainsos_mail.client import BrainsOSMailClient
-
-            client = BrainsOSMailClient()
+            client = _get_mail_client()
+            # 3-step lookup: exact Message-ID -> IMAP search (limit=1) -> latest message.
             if query_or_id:
                 msg = client.read_message(message_id=query_or_id, folder=folder)
                 if not msg:

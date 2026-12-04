@@ -21,10 +21,12 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import time
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 logger = logging.getLogger("brainsos_telemetry.tracing")
 
@@ -95,7 +97,12 @@ def resolve_active_backends(environ: Mapping[str, str] | None = None) -> tuple[b
 
 
 def deterministic_trace_id(session_id: str, task_id: str = "") -> str:
-    """Derive a deterministic 32-hex W3C trace_id from ``session_id`` and ``task_id``."""
+    """Derive a deterministic 32-hex W3C trace_id from ``session_id`` and ``task_id``.
+
+    Hashing ``session_id::task_id`` with SHA-256 and taking the first 16 bytes (128 bits =
+    32 hex chars) lets email workers, agent runners, and LiteLLM correlate spans under the
+    same trace without a shared state store.
+    """
     sid = (session_id or "").strip() or "sessionless"
     tid = (task_id or session_id or "").strip() or "sessionless"
     seed = f"{sid}::{tid}"
@@ -112,7 +119,11 @@ def mint_traceparent(
     task_id: str = "",
     span_id: str | None = None,
 ) -> tuple[str, str, str]:
-    """Mint ``(traceparent, trace_id, span_id)`` in W3C Trace Context v00 format."""
+    """Mint ``(traceparent, trace_id, span_id)`` in W3C Trace Context v00 format.
+
+    Format: ``00-<32-hex trace_id>-<16-hex span_id>-01`` where version ``00`` is the
+    W3C Trace Context spec and trace-flags ``01`` means "sampled".
+    """
     trace_id = deterministic_trace_id(session_id, task_id)
     candidate = (span_id or "").strip().lower()
     sid = candidate if (_SPAN_ID_RE.match(candidate) and candidate != "0" * 16) else mint_span_id()
@@ -177,49 +188,83 @@ def _tcp_probe(host: str, port: int, timeout: float = 0.2) -> bool:
         return False
 
 
+def _resolve_container_http_url(container_names: tuple[str, ...], container_port: int) -> str | None:
+    """Resolve ``http://<bridge_ip>:<port>`` via ``docker inspect`` when host ports are unpublished.
+
+    Implemented locally with ``subprocess`` rather than importing ``brainsos_agent`` so
+    ``brainsOS-telemetry`` stays a lower-layer dependency with zero circular imports.
+    """
+    for name in container_names:
+        try:
+            proc = subprocess.run(
+                ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", name],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                ip = proc.stdout.strip().split()[0]
+                if ip:
+                    return f"http://{ip}:{container_port}"
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_service_url(
+    *,
+    explicit_url: str,
+    environ_passed: bool,
+    loopback_port: int,
+    container_names: tuple[str, ...],
+    container_port: int,
+    dns_hosts: tuple[str, ...],
+    default_host: str,
+) -> str:
+    """4-tier endpoint resolution: explicit env -> loopback port -> docker bridge IP -> Compose DNS."""
+    if explicit_url:
+        if environ_passed or _is_url_reachable(explicit_url, container_port):
+            return explicit_url
+    if _tcp_probe("127.0.0.1", loopback_port, timeout=0.2):
+        return f"http://127.0.0.1:{loopback_port}"
+    resolved = _resolve_container_http_url(container_names, container_port)
+    if resolved and "127.0.0.1" not in resolved:
+        return resolved.rstrip("/")
+    for host in dns_hosts:
+        try:
+            socket.getaddrinfo(host, container_port)
+            return f"http://{host}:{container_port}"
+        except OSError:
+            continue
+    return f"http://{default_host}:{container_port}"
+
+
 def _resolve_lens_endpoint(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
     explicit = (env.get("LENS_OTLP_ENDPOINT") or env.get("BRAINSOS_LENS_URL") or "").strip()
+    candidate = ""
     if explicit:
         candidate = explicit if explicit.endswith(_LENS_TRACES_PATH) else f"{explicit.rstrip('/')}{_LENS_TRACES_PATH}"
-        if (environ is not None and environ is not os.environ) or _is_url_reachable(candidate, 4318):
-            return candidate
 
     try:
         loopback_port = int(env.get("LENS_PORT", "4318"))
     except ValueError:
         loopback_port = 4318
 
-    if _tcp_probe("127.0.0.1", loopback_port, timeout=0.2):
-        return f"http://127.0.0.1:{loopback_port}{_LENS_TRACES_PATH}"
-
-    try:
-        from brainsos_agent.adapters.hermes import resolve_runner_endpoint
-
-        resolved = resolve_runner_endpoint(
-            None,
-            "BRAINSOS_LENS_URL",
-            loopback_port,
-            ("brainsos-telemetry-lens", "brainsos-lens"),
-            4318,
-        )
-        if resolved and "127.0.0.1" not in resolved:
-            return f"{resolved.rstrip('/')}{_LENS_TRACES_PATH}"
-    except Exception:
-        pass
-
-    for host in ("brainsos-telemetry-lens", "lens"):
-        try:
-            socket.getaddrinfo(host, 4318)
-            return f"http://{host}:4318{_LENS_TRACES_PATH}"
-        except OSError:
-            continue
-    return f"http://lens:4318{_LENS_TRACES_PATH}"
+    base_or_full = _resolve_service_url(
+        explicit_url=candidate,
+        environ_passed=(environ is not None and environ is not os.environ),
+        loopback_port=loopback_port,
+        container_names=("brainsos-telemetry-lens", "brainsos-lens"),
+        container_port=4318,
+        dns_hosts=("brainsos-telemetry-lens", "lens"),
+        default_host="lens",
+    )
+    return base_or_full if base_or_full.endswith(_LENS_TRACES_PATH) else f"{base_or_full}{_LENS_TRACES_PATH}"
 
 
 def _is_url_reachable(url: str, default_port: int) -> bool:
-    from urllib.parse import urlparse
-
     try:
         parsed = urlparse(url if "://" in url else f"http://{url}")
         host = parsed.hostname or ""
@@ -238,48 +283,30 @@ def _resolve_langfuse_base_url(environ: Mapping[str, str] | None = None) -> str:
         or env.get("LANGFUSE_BASE_URL")
         or env.get("LANGFUSE_HOST")
         or ""
-    ).strip()
-    if explicit:
-        clean_explicit = explicit.rstrip("/")
-        if (environ is not None and environ is not os.environ) or _is_url_reachable(clean_explicit, 3000):
-            return clean_explicit
+    ).strip().rstrip("/")
 
     try:
         loopback_port = int(env.get("LANGFUSE_PORT", "3001"))
     except ValueError:
         loopback_port = 3001
 
-    if _tcp_probe("127.0.0.1", loopback_port, timeout=0.2):
-        return f"http://127.0.0.1:{loopback_port}"
-
-    try:
-        from brainsos_agent.adapters.hermes import resolve_runner_endpoint
-
-        resolved = resolve_runner_endpoint(
-            None,
-            "BRAINSOS_LANGFUSE_URL",
-            loopback_port,
-            ("brainsos-telemetry-langfuse-web", "brainsos-langfuse-web"),
-            3000,
-        )
-        if resolved and "127.0.0.1" not in resolved:
-            return resolved.rstrip("/")
-    except Exception:
-        pass
-
-    for host in ("brainsos-telemetry-langfuse-web", "langfuse-web"):
-        try:
-            socket.getaddrinfo(host, 3000)
-            return f"http://{host}:3000"
-        except OSError:
-            continue
-    return "http://langfuse-web:3000"
+    return _resolve_service_url(
+        explicit_url=explicit,
+        environ_passed=(environ is not None and environ is not os.environ),
+        loopback_port=loopback_port,
+        container_names=("brainsos-telemetry-langfuse-web", "brainsos-langfuse-web"),
+        container_port=3000,
+        dns_hosts=("brainsos-telemetry-langfuse-web", "langfuse-web"),
+        default_host="langfuse-web",
+    )
 
 
 def _stdlib_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float = 10.0) -> bool:
     try:
         data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+        # Empty `ProxyHandler({})` bypasses HTTPS_PROXY/HTTP_PROXY (e.g. tool-egress-proxy)
+        # so internal Docker/loopback telemetry posts go directly to Lens/Langfuse.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200))

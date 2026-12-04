@@ -11,6 +11,8 @@ from pydantic import ValidationError
 
 from brainsos_skills.models import Skill, SkillMetadata, SkillSourceType
 
+# Non-greedy (.*?) stops at the first closing '---' so horizontal rules in the Markdown
+# body are not swallowed into frontmatter; re.DOTALL lets '.' match newlines.
 FRONTMATTER_PATTERN = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 
 
@@ -25,6 +27,8 @@ def parse_skill_text(content: str, file_path: Optional[Path] = None, source_type
     frontmatter_raw, markdown_body = match.groups()
 
     try:
+        # Use yaml.safe_load (never yaml.load) so untrusted SKILL.md files cannot
+        # execute arbitrary Python object-deserialization tags.
         data: Dict[str, Any] = yaml.safe_load(frontmatter_raw) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid YAML frontmatter: {exc}") from exc
@@ -36,7 +40,8 @@ def parse_skill_text(content: str, file_path: Optional[Path] = None, source_type
     if not name or not isinstance(name, str):
         raise ValueError("Frontmatter missing required string field: 'name'.")
 
-    # Name convention: lowercase, dot-namespaced or hyphenated (e.g. 'plan.ux', 'plan.copy', 'agents-discipline')
+    # Allowed grammar: lowercase alphanumeric segments separated by '.' or '-', plus
+    # optional ':subcommand' suffixes (e.g. 'plan.ux', 'plan:copy', 'agents-discipline').
     if not re.match(r"^[a-z0-9]+([.-][a-z0-9]+)*(:[a-z0-9]+)*$", name):
         raise ValueError(f"Skill name '{name}' must be lowercase, dot-namespaced, or hyphenated (e.g. 'plan.ux', 'plan.copy', 'agents-discipline').")
 
@@ -48,9 +53,9 @@ def parse_skill_text(content: str, file_path: Optional[Path] = None, source_type
         metadata = SkillMetadata(
             name=name,
             description=description.strip(),
-            version=str(data.get("version", "0.1.0")),
-            tags=list(data.get("tags", [])),
-            triggers=list(data.get("triggers", [])),
+            version=str(data.get("version") or "0.1.0"),
+            tags=list(data.get("tags") or []),
+            triggers=list(data.get("triggers") or []),
             author=data.get("author", "Patterns at Scale"),
         )
     except ValidationError as exc:

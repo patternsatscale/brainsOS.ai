@@ -269,3 +269,25 @@ async def test_tenant_scoped_memory_execution(tmp_path, monkeypatch):
     assert write_data5["success"] is False
     assert "Cannot resolve target tenant agent" in write_data5["error"]
 
+
+@pytest.mark.asyncio
+async def test_mail_tool_uses_from_env_in_production(mcp_server):
+    """Verify _get_mail_client() calls BrainsOSMailClient.from_env() when unpatched as a class."""
+    mock_client = MagicMock()
+    mock_client.send_mail.return_value = "<env-msg-456@brainsos.local>"
+
+    with patch("brainsos_mail.client.BrainsOSMailClient.from_env", return_value=mock_client) as mock_from_env:
+        send_res = await mcp_server.call_tool(
+            "send_email",
+            {
+                "to": "operator@brainsos.local",
+                "subject": "FromEnv Check",
+                "body": "Uses from_env in production",
+            },
+        )
+        assert send_res is not None
+        send_data = json.loads(send_res[0][0].text)
+        assert send_data["success"] is True
+        assert send_data["message_id"] == "<env-msg-456@brainsos.local>"
+        mock_from_env.assert_called_once()
+

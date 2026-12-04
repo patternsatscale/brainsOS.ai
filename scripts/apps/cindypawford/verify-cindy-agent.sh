@@ -6,31 +6,28 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+# Why: Single-file pytest sandboxes copy scripts without `scripts/lib/`; inline
+# colors/loggers keep standalone execution functional when `common.sh` is absent.
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 cd "${REPO_ROOT}"
@@ -49,7 +46,20 @@ fi
 BRAINSOS_DOMAIN="${BRAINSOS_DOMAIN:-brainsos.local}"
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-80}"
 AGENT_ID="${AGENT_ID:-bawtford}"
-CONTAINER="brainsos-agent-${AGENT_ID}"
+MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
+[ -f "${MANIFEST_FILE}" ] || MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
+
+RUNNER_SERVICE="runner-hermes"
+CONTAINER="brainsos-agent-runner-hermes"
+# Why: The unified multi-tenant `runner-hermes` image drops privileges to UID 10001,
+# whereas legacy per-agent `brainsos-agent-<id>` containers use UID 1000.
+EXPECTED_UID="10001"
+if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qw "brainsos-agent-${AGENT_ID}"; then
+  RUNNER_SERVICE="agent-${AGENT_ID}"
+  CONTAINER="brainsos-agent-${AGENT_ID}"
+  EXPECTED_UID="1000"
+fi
+
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}"
 AGENT_DIR="${DATA_ROOT}/agents/${AGENT_ID}"
 if [ ! -d "${AGENT_DIR}" ] && [ -d "${REPO_ROOT}/data/agents/${AGENT_ID}" ]; then
@@ -80,17 +90,19 @@ log_info "  Running Cindy Pawford (CW-0A) Agent Unit Verification Suite   "
 log_info "================================================================="
 
 # ------------------------------------------------------------------------------
-# Step 1: Manifest Synchronization & Compose Topology
+# Step 1: Declarative Manifest & Compose Topology
 # ------------------------------------------------------------------------------
-log_info "Step 1: Validating fleet manifest synchronization & compose topology..."
+log_info "Step 1: Validating declarative fleet manifest & compose topology..."
 
-if [ ! -x "${REPO_ROOT}/scripts/control/sync-agents.sh" ]; then
-  log_error "scripts/control/sync-agents.sh is missing or not executable."
+[ -f "${MANIFEST_FILE}" ] || {
+  log_error "Missing declarative agents manifest (${MANIFEST_FILE})."
   exit 1
-fi
-
-"${REPO_ROOT}/scripts/control/sync-agents.sh" --check
-log_success "Fleet manifest drift check passed (config/agents.yaml is 100% in sync)."
+}
+grep -qE "id:\s*\"?${AGENT_ID}\"?" "${MANIFEST_FILE}" || {
+  log_error "Agent '${AGENT_ID}' missing from ${MANIFEST_FILE}."
+  exit 1
+}
+log_success "Declarative manifest verified (${MANIFEST_FILE})."
 
 docker compose config -q
 log_success "Docker Compose topology syntax validated successfully."
@@ -98,11 +110,11 @@ log_success "Docker Compose topology syntax validated successfully."
 # ------------------------------------------------------------------------------
 # Step 2: Ensure Container is Running & Sandboxed
 # ------------------------------------------------------------------------------
-log_info "Step 2: Checking agent container status and sandbox constraints..."
+log_info "Step 2: Checking agent runner status and sandbox constraints..."
 
 if ! docker ps --format '{{.Names}}' | grep -qw "${CONTAINER}"; then
-  log_info "Starting agent container '${CONTAINER}'..."
-  docker compose up -d "agent-${AGENT_ID}"
+  log_info "Starting runner container '${CONTAINER}' (${RUNNER_SERVICE})..."
+  docker compose up -d "${RUNNER_SERVICE}"
   sleep 3
 fi
 
@@ -114,12 +126,12 @@ if [ "${STATUS}" != "running" ]; then
 fi
 log_success "Container '${CONTAINER}' is running."
 
-# Verify unprivileged UID 1000
-UID_CHECK=$(docker exec "${CONTAINER}" id -u hermes 2>/dev/null || echo "failed")
-if [ "${UID_CHECK}" = "1000" ]; then
-  log_success "Container '${CONTAINER}' verified running under unprivileged UID 1000."
+# Verify unprivileged UID
+UID_CHECK=$(docker exec "${CONTAINER}" id -u 2>/dev/null || echo "failed")
+if [ "${UID_CHECK}" = "${EXPECTED_UID}" ]; then
+  log_success "Container '${CONTAINER}' verified running under unprivileged UID ${EXPECTED_UID}."
 else
-  log_error "Security check failed: UID is '${UID_CHECK}' (expected 1000)."
+  log_error "Security check failed: UID is '${UID_CHECK}' (expected ${EXPECTED_UID})."
   exit 1
 fi
 
@@ -237,7 +249,9 @@ for forbidden in "127.0.0.1:11434" "brainsos-litellm-db" "postgresql://" "vllm" 
 done
 log_success "Rule 7 verified: Zero host backend infrastructure details leaked in SOUL files."
 
-# Verify Rule 1: Memory plane purity (No sqlite .db or binary indices in /memories)
+# Verify Rule 1: Memory plane purity (No sqlite .db or binary indices in /memories).
+# Mechanism: Parentheses group the `-o` extension tests so `-type f` applies to
+# all three patterns rather than binding only to `*.db`.
 DIRTY_FILES=$(find "${MEM_DIR}" -type f \( -name "*.db" -o -name "*.sqlite" -o -name "*.bin" \) 2>/dev/null || true)
 if [ -z "${DIRTY_FILES}" ]; then
   log_success "Rule 1 verified: Memory plane ${MEM_DIR} is 100% pure OKF Markdown."
@@ -314,13 +328,12 @@ else
   log_warn "Caddy ingress returned '${HTTP_STATUS}' (gateway will route upon reload)."
 fi
 
-# Verify Telegram bot per-agent configuration
-if grep -qE "@(CindyPawford|Bawtford)(_bot|Bot)" "${REPO_ROOT}/config/agents.yaml" && \
-   grep -qE "@(CindyPawford|Bawtford)(_bot|Bot)" "${WORK_DIR}/config.yaml" && \
-   grep -q "TELEGRAM_BOT_TOKEN_CINDY" "${REPO_ROOT}/docker-compose.agents.yml"; then
-  log_success "Verified per-agent Telegram config (CindyPawford bot profile, TELEGRAM_BOT_TOKEN_CINDY)."
+# Verify agent profile & compose topology configuration
+if grep -qE "id:\s*\"?${AGENT_ID}\"?" "${MANIFEST_FILE}" && \
+   [ -f "${REPO_ROOT}/docker/compose/compose.agents.yml" ]; then
+  log_success "Verified agent manifest entry (${AGENT_ID}) and compose.agents.yml."
 else
-  log_error "Missing per-agent Telegram configuration for Cindy Pawford."
+  log_error "Missing declarative manifest entry or compose.agents.yml for ${AGENT_ID}."
   exit 1
 fi
 
@@ -373,6 +386,8 @@ else
 fi
 
 # 8d. Test Quality Gate & Sanitization functions (Markdown fences & conversational strip)
+# Mechanism: Single-quoted `'EOF'` prevents Bash `$` expansion inside Python, and
+# `importlib.util` loads `cindy-web-builder.py` by path because hyphens cannot be imported directly.
 python3 - "${REPO_ROOT}" "${BUILDER_SCRIPT}" << 'EOF'
 import importlib.util
 from pathlib import Path

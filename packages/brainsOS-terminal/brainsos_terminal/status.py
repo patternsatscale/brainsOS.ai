@@ -1,11 +1,16 @@
 """Internal Platform Service Health Probing."""
 
+from __future__ import annotations
+
 import os
 import socket
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+# Probes target internal Docker Compose service/network DNS aliases on
+# `brainsos-internal-net` rather than localhost ports so health checks work
+# unchanged from inside the editor/terminal container.
 DEFAULT_SERVICES: List[Tuple[str, Any, str]] = [
     ("LiteLLM Gateway", "http://litellm:4000/v1/models", "HTTP"),
     ("Caddy Gateway", "http://caddy:80", "HTTP"),
@@ -18,7 +23,7 @@ DEFAULT_SERVICES: List[Tuple[str, Any, str]] = [
 
 
 def check_http(url: str, auth_key: str = "", timeout: float = 3.0) -> Tuple[bool, str]:
-    """Probe an HTTP/HTTPS endpoint."""
+    """Probe an HTTP/HTTPS endpoint and classify 401/403/404/405 as reachable."""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "brainsos-status/1.0"})
         if auth_key:
@@ -26,7 +31,8 @@ def check_http(url: str, auth_key: str = "", timeout: float = 3.0) -> Tuple[bool
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return True, f"HTTP {resp.status}"
     except urllib.error.HTTPError as e:
-        # 401, 403, 404, 405 indicate server is up and responding
+        # Receiving 401/403/404/405 proves the HTTP server accepted TCP+HTTP and
+        # sent a valid status line; auth/route rejection still means the daemon is up.
         if e.code in (401, 403, 404, 405):
             return True, f"HTTP {e.code}"
         return False, f"HTTP {e.code}"
@@ -35,13 +41,12 @@ def check_http(url: str, auth_key: str = "", timeout: float = 3.0) -> Tuple[bool
 
 
 def check_tcp(host: str, port: int, timeout: float = 2.0) -> Tuple[bool, str]:
-    """Probe a raw TCP socket."""
+    """Probe a raw TCP port using a context-managed socket so FDs never leak."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect((host, port))
-        s.close()
-        return True, "OPEN"
+        # `create_connection` handles IPv4/IPv6 resolution and closes the socket
+        # if connect() raises; the `with` block guarantees close() on success too.
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, "OPEN"
     except Exception as e:
         return False, str(e)[:30]
 
@@ -103,7 +108,8 @@ def format_status_report(results: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def main():
+def main() -> None:
+    """Probe default internal services and print the formatted ANSI table."""
     results = probe_all_services()
     print(format_status_report(results))
 

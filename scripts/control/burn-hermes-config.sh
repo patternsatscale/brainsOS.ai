@@ -6,29 +6,34 @@
 # config/default_runners/hermes/ files.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 cd "${REPO_ROOT}"
 
 TARGET_DIR="${REPO_ROOT}/config/default_runners/hermes"
 mkdir -p "${TARGET_DIR}"
 
-CONTAINER_NAME="brainsos-runner-hermes"
+# Canonical container name defined in docker/compose/compose.agents.yml.
+CONTAINER_NAME="brainsos-agent-runner-hermes"
 CONTAINER_RUNNING=false
 
 if command -v docker &>/dev/null && docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${CONTAINER_NAME}$"; then
@@ -63,14 +68,31 @@ else
   fi
 fi
 
-# Sanitize host-specific loops (Rule 2: normalize http://localhost:4000 to http://litellm:4000)
-for file in "${TARGET_DIR}/config.yaml" "${TARGET_DIR}/config.json"; do
-  if [ -f "${file}" ]; then
-    sed -i.bak 's|http://localhost:4000|http://litellm:4000|g' "${file}"
-    sed -i.bak 's|http://127.0.0.1:4000|http://litellm:4000|g' "${file}"
-    rm -f "${file}.bak"
-  fi
-done
+# Sanitize host-specific loopbacks (Rule 2: normalize localhost/127.0.0.1:4000 -> http://litellm:4000)
+# using an atomic same-directory temp file + os.replace rather than non-atomic sed -i.
+python3 - "${TARGET_DIR}/config.yaml" "${TARGET_DIR}/config.json" << 'PYEOF'
+import os, sys, tempfile
+
+for target in sys.argv[1:]:
+    if not os.path.isfile(target):
+        continue
+    with open(target, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    updated = raw.replace("http://localhost:4000", "http://litellm:4000").replace(
+        "http://127.0.0.1:4000", "http://litellm:4000"
+    )
+    if updated == raw:
+        continue
+    fd, tmp_path = tempfile.mkstemp(prefix=".burn.", dir=os.path.dirname(os.path.abspath(target)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated)
+        os.replace(tmp_path, target)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+PYEOF
 
 log_success "Sanitized provider base URLs to internal Docker network (http://litellm:4000)."
 log_info "Current git diff for Hermes default configuration:"

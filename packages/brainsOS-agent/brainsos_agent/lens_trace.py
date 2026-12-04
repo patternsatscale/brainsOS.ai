@@ -16,31 +16,41 @@ import time
 from typing import Any
 
 import httpx
-from brainsos_telemetry.tracing import deterministic_trace_id, resolve_active_backends
+from brainsos_telemetry.tracing import resolve_active_backends
 
-thread_trace_id = deterministic_trace_id
+from ._otlp import (
+    SCOPE_NAME as _SCOPE_NAME,
+)
+from ._otlp import (
+    SERVICE_NAME as _SERVICE_NAME,
+)
+from ._otlp import (
+    SPAN_KIND_INTERNAL as _SPAN_KIND_INTERNAL,
+)
+from ._otlp import (
+    STATUS_ERROR as _STATUS_ERROR,
+)
+from ._otlp import (
+    STATUS_UNSET as _STATUS_UNSET,
+)
+from ._otlp import (
+    local_domain as _local_domain,
+)
+from ._otlp import (
+    otlp_attr,
+    post_otlp_json,
+    thread_trace_id,
+)
+from ._otlp import (
+    to_unix_nano as _to_unix_nano,
+)
+from ._otlp import (
+    truncate_text as _truncate,
+)
 
 logger = logging.getLogger("brainsos_agent.lens")
 
-_MAX_TEXT = 8000
-_SCOPE_NAME = "brainsos-agent"
-_SERVICE_NAME = "brainsos-agent-worker"
 _OTLP_TRACES_PATH = "/v1/traces"
-
-_SPAN_KIND_INTERNAL = 1
-_STATUS_UNSET = 0
-_STATUS_ERROR = 2
-
-
-def _truncate(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return value if len(value) <= _MAX_TEXT else value[:_MAX_TEXT] + "…[truncated]"
-
-
-def _to_unix_nano(ts: float | None) -> str:
-    ts = ts if ts is not None else time.time()
-    return str(int(ts * 1_000_000_000))
 
 
 def is_lens_enabled() -> bool:
@@ -79,17 +89,7 @@ def lens_settings() -> tuple[str, str] | None:
 
 
 def _attr(key: str, value: Any) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return {"key": key, "value": {"boolValue": value}}
-    if isinstance(value, int):
-        return {"key": key, "value": {"intValue": str(value)}}
-    if isinstance(value, (list, tuple)):
-        return {"key": key, "value": {"arrayValue": {"values": [{"stringValue": str(v)} for v in value]}}}
-    if not isinstance(value, str):
-        value = json.dumps(value, default=str)
-    return {"key": key, "value": {"stringValue": value}}
+    return otlp_attr(key, value, encode_ints=True)
 
 
 def build_lens_email_run_otlp(
@@ -114,12 +114,7 @@ def build_lens_email_run_otlp(
     start_ts = started_at if started_at is not None else end_ts
     clean_subj = (subject or "").strip()
     span_name = f"email-run {agent_id}: {clean_subj[:80]}" if clean_subj else f"email-run {agent_id}"
-    local_domain = (
-        os.getenv("BRAINSOS_LOCAL_DOMAIN")
-        or os.getenv("BRAINSOS_MAIL_DOMAIN")
-        or os.getenv("BRAINSOS_DOMAIN")
-        or "brainsos.local"
-    ).strip()
+    local_domain = _local_domain()
 
     in_messages = [{"role": "user", "content": _truncate(input_text) or ""}] if input_text else None
     out_messages = [{"role": "assistant", "content": _truncate(output_text) or ""}] if output_text else None
@@ -185,18 +180,18 @@ async def record_lens_mail_run_trace(http_client: httpx.AsyncClient | None = Non
             "Authorization": f"Bearer {tracing_key}",
             "Content-Type": "application/json",
         }
-        client = http_client or httpx.AsyncClient(trust_env=False)
-        try:
-            resp = await client.post(endpoint_url, json=payload, headers=headers, timeout=10.0)
-        finally:
-            if http_client is None:
-                await client.aclose()
-        if 200 <= resp.status_code < 300:
-            return True
-        logger.warning("LiteLLM Lens OTLP export returned HTTP %s: %s", resp.status_code, resp.text[:200])
     except Exception as e:
-        logger.warning("Failed to record email-run span in LiteLLM Lens: %s", e)
-    return False
+        logger.warning("Failed to build email-run span for LiteLLM Lens: %s", e)
+        return False
+    return await post_otlp_json(
+        endpoint_url,
+        payload,
+        headers,
+        http_client=http_client,
+        logger=logger,
+        backend_label="LiteLLM Lens",
+        trust_env=False,
+    )
 
 
 build_lens_mail_run_otlp_payload = build_lens_email_run_otlp

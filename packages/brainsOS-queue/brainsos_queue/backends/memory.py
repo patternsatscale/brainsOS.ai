@@ -14,6 +14,9 @@ class MemoryQueueBackend(QueueBackend):
     """In-memory work queue backend using asyncio locks and FIFO ordered dictionaries."""
 
     def __init__(self) -> None:
+        # OrderedDict preserves FIFO insertion order; asyncio.Lock prevents coroutines
+        # from interleaving check-then-act steps across await points; asyncio.Event
+        # lets idle workers sleep without busy-polling.
         self._tasks: dict[str, Task] = OrderedDict()
         self._lock = asyncio.Lock()
         self._notify_events: dict[str, asyncio.Event] = {}
@@ -23,12 +26,15 @@ class MemoryQueueBackend(QueueBackend):
             self._notify_events[queue_name] = asyncio.Event()
         return self._notify_events[queue_name]
 
+    def notify(self, queue_name: str) -> None:
+        """Signal waiting workers that a task in queue_name may be ready."""
+        self._get_event(queue_name).set()
+
     async def enqueue(self, task: Task) -> Task:
         async with self._lock:
             self._tasks[task.id] = task
             # Signal any waiting workers for this queue
-            event = self._get_event(task.queue)
-            event.set()
+            self.notify(task.queue)
         return task
 
     async def dequeue(self, queue_name: str) -> Task | None:
@@ -44,7 +50,7 @@ class MemoryQueueBackend(QueueBackend):
             now = time.time()
             active_cutoff = now - lease_timeout_sec
 
-            # 1. Reclaim expired leases
+            # 1. Reclaim expired leases so a crashed worker cannot permanently wedge a partition.
             for task in self._tasks.values():
                 if (
                     task.status == TaskStatus.PROCESSING
@@ -53,7 +59,8 @@ class MemoryQueueBackend(QueueBackend):
                 ):
                     task.mark_failed("Lease timeout exceeded (worker crashed)")
 
-            # 2. Identify active partition keys
+            # 2. Identify active partition keys (same partition_key runs serially;
+            # distinct partitions or partition_key=None can execute concurrently).
             active_partitions = {
                 t.partition_key
                 for t in self._tasks.values()
@@ -88,8 +95,7 @@ class MemoryQueueBackend(QueueBackend):
         async with self._lock:
             self._tasks[task.id] = task
             if task.status in (TaskStatus.QUEUED, TaskStatus.FAILED):
-                event = self._get_event(task.queue)
-                event.set()
+                self.notify(task.queue)
         return task
 
     async def heartbeat(self, task_id: str) -> None:

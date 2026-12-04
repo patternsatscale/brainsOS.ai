@@ -1,3 +1,6 @@
+# Automates GitHub Projects v2 board updates: whenever an issue is assigned,
+# runs a single-quoted (`'EOF'`) Python heredoc calling `gh api graphql` to
+# locate or attach the issue in the repository's Project and move Status -> In Progress.
 name: Auto Move Issue to In Progress on Assignment
 
 on:

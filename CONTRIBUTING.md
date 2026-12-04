@@ -35,11 +35,12 @@ cp .env.example .env
 # Run idempotent host baseline setup (audits permissions, sets up Ollama)
 ./scripts/setup/setup-host.sh --pull-model
 
-# Scaffold memory plane and build agent sandbox
+# Scaffold memory plane, build portal SPA, and build agent sandbox
 ./scripts/setup/setup-memories.sh
+./scripts/setup/setup-portal.sh
 ./scripts/setup/setup-hermes.sh
 
-# Start the host control plane and container cluster
+# Start the host control plane and container cluster (or run `make setup && make up`)
 ./scripts/control/start-control-plane.sh start
 docker compose up -d
 ```
@@ -64,15 +65,17 @@ docker compose up -d
    Run the local verification checks:
    ```bash
    # 1. Shell script syntax validation
-   find scripts -type f -name "*.sh" -exec bash -n {} +
+   find scripts packages/brainsOS-appliance -type f -name "*.sh" -exec bash -n {} +
 
    # 2. Docker compose configuration validation
    docker compose config -q
 
-   # 3. Fleet manifest zero-drift validation
-   ./scripts/control/sync-agents.sh --check
+   # 3. Private fleet reference audit & declarative manifest validation
+   ./scripts/verify/verify-no-private-refs.sh
+   python3 -c "import yaml; data = yaml.safe_load(open('config/default_settings/agents.yaml')); assert 'agents' in data"
 
-   # 4. Service-specific verification (e.g. queue, egress, memory)
+   # 4. Package tests, linting, and service-specific verification (when .env is configured)
+   make test && make lint
    ./scripts/verify/verify-fleet.sh
    ./scripts/verify/verify-memories.sh
    ```
@@ -88,8 +91,8 @@ docker compose up -d
 
 ## 4. Coding Standards
 
-- **Shell Scripts**: Bash scripts must use `set -euo pipefail` where appropriate, discover `REPO_ROOT` dynamically, and provide informative status output with idempotent execution.
-- **Python**: Follow PEP 8. Standalone packages (`packages/brainsOS-memory`, `packages/brainsOS-mail`, `packages/brainsOS-queue`) must include dedicated pytest suites with high test coverage.
+- **Shell Scripts**: Bash scripts must use `set -euo pipefail` where appropriate, source `scripts/lib/common.sh` (with inline fallbacks for standalone test fixtures), discover `REPO_ROOT` dynamically, use single-quoted Python heredocs (`<< 'PYEOF'`), and avoid symlinks (`AGENTS.md` Rule 8).
+- **Python & TypeScript**: Follow PEP 8 (`ruff` + `mypy` via `make lint`) and TypeScript strict checks (`packages/brainsOS-portal/`, `infra/`). Standalone packages must include dedicated `pytest` / `vitest` suites (`make test`).
 - **Documentation**: All new features, environment variables, or port configurations must be documented in [README.md](README.md).
 
 ---

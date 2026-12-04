@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email
+import logging
 import re
 import uuid
 from email import policy
@@ -11,6 +12,8 @@ from html.parser import HTMLParser
 from typing import Any, cast
 
 from .models import Attachment, ParsedInboundEmail
+
+logger = logging.getLogger(__name__)
 
 
 def _extract_payload_bytes(part: Any) -> bytes:
@@ -23,6 +26,17 @@ def _extract_payload_bytes(part: Any) -> bytes:
     return b""
 
 
+def _decode_text_part(part: Any) -> str:
+    """Decode a text/* MIME part, falling back to raw byte decoding on malformed headers."""
+    try:
+        return str(part.get_content())
+    except Exception as exc:
+        logger.debug("Falling back to raw payload decode for text part: %s", exc)
+        payload_bytes = _extract_payload_bytes(part)
+        charset = part.get_content_charset() or "utf-8"
+        return payload_bytes.decode(charset, errors="replace")
+
+
 class _HTMLTextExtractor(HTMLParser):
     """Safely extracts visible plain text from an HTML email payload."""
 
@@ -32,6 +46,8 @@ class _HTMLTextExtractor(HTMLParser):
         self._ignore: bool = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # Ignore non-visible metadata/code blocks and insert newlines on block-level tags
+        # so adjacent paragraphs or table rows don't glue together.
         if tag.lower() in ("script", "style", "head", "title"):
             self._ignore = True
         elif tag.lower() in ("p", "br", "div", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "li"):
@@ -53,6 +69,9 @@ class _HTMLTextExtractor(HTMLParser):
 
 def _decode_header_str(val: Any) -> str:
     """Safely decodes an RFC 2047 encoded header string."""
+    # RFC 2047 represents non-ASCII headers as '=?charset?encoding?text?=' (e.g.
+    # '=?ISO-8859-1?Q?Ren=E9?='); errors='replace' prevents malformed charsets
+    # from crashing inbound email ingestion.
     if not val:
         return ""
     try:
@@ -64,7 +83,8 @@ def _decode_header_str(val: Any) -> str:
             else:
                 decoded.append(str(part))
         return "".join(decoded).strip()
-    except Exception:
+    except Exception as exc:
+        logger.debug("Falling back to raw header value for %r: %s", val, exc)
         return str(val).strip()
 
 
@@ -88,6 +108,9 @@ def resolve_thread_id(headers: dict[str, Any]) -> str:
       2. Else if In-Reply-To exists, return that Message-ID.
       3. Else, return the message's own Message-ID.
     """
+    # RFC 5322 thread-root priority: References[0] -> In-Reply-To -> own Message-ID ->
+    # synthetic fallback. This thread_id also acts as the queue partition_key so replies
+    # in the same conversation serialize cleanly.
     case_map = {k.lower(): v for k, v in headers.items() if v is not None}
 
     # 1. Check References header
@@ -188,8 +211,9 @@ def parse_inbound_mime(raw_mime: bytes | str) -> ParsedInboundEmail:
 
     try:
         msg = email.message_from_bytes(raw_bytes, policy=policy.default)
-    except Exception:
-        # Fallback to compat policy if default parser encounters an unhandled structure
+    except Exception as exc:
+        # Fallback to compat32 policy if strict policy.default fails on malformed MIME.
+        logger.debug("Falling back to compat32 MIME policy: %s", exc)
         msg = email.message_from_bytes(raw_bytes, policy=cast(Any, policy.compat32))
 
     # Collect headers into dictionary
@@ -198,7 +222,8 @@ def parse_inbound_mime(raw_mime: bytes | str) -> ParsedInboundEmail:
         headers[k] = _decode_header_str(msg.get(k, ""))
 
     raw_msg_id = headers.get("Message-ID", "").strip()
-    msg_id = extract_message_ids(raw_msg_id)[0] if extract_message_ids(raw_msg_id) else raw_msg_id
+    extracted_ids = extract_message_ids(raw_msg_id)
+    msg_id = extracted_ids[0] if extracted_ids else raw_msg_id
     if not msg_id:
         msg_id = f"<inbound-{uuid.uuid4().hex[:12]}@brainsos.local>"
 
@@ -234,37 +259,15 @@ def parse_inbound_mime(raw_mime: bytes | str) -> ParsedInboundEmail:
                     )
                 )
             elif content_type == "text/plain":
-                try:
-                    text = part.get_content()
-                except Exception:
-                    payload_bytes = _extract_payload_bytes(part)
-                    charset = part.get_content_charset() or "utf-8"
-                    text = payload_bytes.decode(charset, errors="replace")
-                plain_text_parts.append(text)
+                plain_text_parts.append(_decode_text_part(part))
             elif content_type == "text/html":
-                try:
-                    html_content = part.get_content()
-                except Exception:
-                    payload_bytes = _extract_payload_bytes(part)
-                    charset = part.get_content_charset() or "utf-8"
-                    html_content = payload_bytes.decode(charset, errors="replace")
-                html_parts.append(html_content)
+                html_parts.append(_decode_text_part(part))
     else:
         content_type = str(msg.get_content_type() or "").lower()
         if content_type == "text/plain":
-            try:
-                plain_text_parts.append(msg.get_content())
-            except Exception:
-                payload_bytes = _extract_payload_bytes(msg)
-                charset = msg.get_content_charset() or "utf-8"
-                plain_text_parts.append(payload_bytes.decode(charset, errors="replace"))
+            plain_text_parts.append(_decode_text_part(msg))
         elif content_type == "text/html":
-            try:
-                html_parts.append(msg.get_content())
-            except Exception:
-                payload_bytes = _extract_payload_bytes(msg)
-                charset = msg.get_content_charset() or "utf-8"
-                html_parts.append(payload_bytes.decode(charset, errors="replace"))
+            html_parts.append(_decode_text_part(msg))
 
     raw_html = "\n\n".join(html_parts) if html_parts else None
 

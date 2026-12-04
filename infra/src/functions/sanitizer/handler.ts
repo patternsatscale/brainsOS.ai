@@ -1,3 +1,10 @@
+/**
+ * Email Sanitizer Lambda entry point.
+ * Accepts either direct AWS SES event records or S3 object-created records, validates
+ * bucket/key coordinates against path traversal, fetches raw MIME from S3 `raw/`,
+ * runs the 5-stage sanitizer pipeline, and writes either `approved/` + SQS Claim-Check
+ * or `quarantine/`.
+ */
 import {
   S3Client,
   GetObjectCommand,
@@ -66,6 +73,8 @@ export interface SesEvent {
   Records?: IngressEventRecord[];
 }
 
+// Allowlist check prevents S3 key path-traversal (`..`, `%2e%2e`, nested `/`) when
+// building `approved/${messageId}.json` and `quarantine/${messageId}.json`.
 export function isValidMessageId(messageId: string): boolean {
   return (
     Boolean(messageId) &&
@@ -94,6 +103,8 @@ export type ExtractedCoordinates =
   | { status: "skip"; reason: string }
   | { status: "invalid"; reason: string };
 
+// Validate event bucket (must match configured defaultBucket) and decode/check keys
+// before issuing any AWS SDK GetObject call.
 export function extractS3Coordinates(
   record: IngressEventRecord,
   defaultBucket: string

@@ -283,7 +283,9 @@ render_sogo_nginx_conf
 nginx -t
 service nginx start
 
-# 5b. Render dynamic sogo.conf with live credentials atomically via Python (no sed)
+# 5b. Render dynamic sogo.conf with live credentials atomically via Python (no sed).
+# Using Python instead of `sed` avoids delimiter/command injection when DB passwords
+# contain `/`, `@`, `&`, or `'`, while `mkstemp` (0600) + `os.replace` ensures atomic writes.
 if [ -f /etc/sogo/sogo.conf.template ]; then
     echo "[BRAINSOS-SOGO] Generating /etc/sogo/sogo.conf from template..."
     SOGO_CONF_TEMPLATE="/etc/sogo/sogo.conf.template" \
@@ -305,6 +307,7 @@ template_path = os.environ["SOGO_CONF_TEMPLATE"]
 output_path = os.environ["SOGO_CONF_OUT"]
 db_host = os.environ["SOGO_RENDER_HOST"]
 db_port = os.environ["SOGO_RENDER_PORT"]
+# Percent-encode user/pass/db before building the PostgreSQL connection URI inside sogo.conf.
 db_user = urllib.parse.quote(os.environ["SOGO_RENDER_USER"], safe="")
 db_pass = urllib.parse.quote(os.environ["SOGO_RENDER_PASS"], safe="")
 db_name = urllib.parse.quote(os.environ["SOGO_RENDER_NAME"], safe="")

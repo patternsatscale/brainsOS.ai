@@ -48,15 +48,30 @@ TIMEOUT=900
 EXPECT="completed"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --agent) AGENT="$2"; shift 2 ;;
-    --to) TO_ADDR="$2"; shift 2 ;;
-    --body) BODY="$2"; shift 2 ;;
-    --timeout) TIMEOUT="$2"; shift 2 ;;
-    --expect) EXPECT="$2"; shift 2 ;;
+    --agent)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--agent requires a value."; exit 2; }
+      AGENT="$2"; shift 2 ;;
+    --to)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--to requires a value."; exit 2; }
+      TO_ADDR="$2"; shift 2 ;;
+    --body)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--body requires a value."; exit 2; }
+      BODY="$2"; shift 2 ;;
+    --timeout)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--timeout requires seconds."; exit 2; }
+      TIMEOUT="$2"; shift 2 ;;
+    --expect)
+      [ $# -ge 2 ] && [ -n "${2:-}" ] || { log_error "--expect requires a status."; exit 2; }
+      EXPECT="$2"; shift 2 ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) log_error "Unknown argument: $1"; exit 2 ;;
   esac
 done
+
+if [[ ! "${TIMEOUT}" =~ ^[0-9]+$ ]] || [ "${TIMEOUT}" -le 0 ]; then
+  log_error "--timeout must be a positive integer (got '${TIMEOUT}')."
+  exit 2
+fi
 
 ADMIN_EMAIL="${BRAINSOS_ADMIN_EMAIL:?BRAINSOS_ADMIN_EMAIL not set}"
 [ -z "${TO_ADDR}" ] && TO_ADDR="${AGENT}@${ADMIN_EMAIL#*@}"
@@ -100,8 +115,9 @@ def find_replies():
         ids = data[0].split() if status == "OK" and data and data[0] else []
         replies = []
         for i in ids:
-            _, fetched = imap.fetch(i, "(RFC822)")
-            replies.append(message_from_bytes(fetched[0][1], policy=policy.default))
+            typ, fetched = imap.fetch(i, "(RFC822)")
+            if typ == "OK" and fetched and isinstance(fetched[0], tuple):
+                replies.append(message_from_bytes(fetched[0][1], policy=policy.default))
         return replies
 
 

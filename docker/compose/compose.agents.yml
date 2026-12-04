@@ -18,6 +18,8 @@ services:
     image: brainsos-hermes-runner:latest
     container_name: brainsos-agent-runner-hermes
     restart: unless-stopped
+    # Drop all Linux capabilities first, then grant only the 4 s6-overlay needs during
+    # cont-init (`01-tool-egress-ca`) to chown /opt/data and drop to UID/GID 10001:10001.
     cap_drop:
       - ALL
     cap_add:
@@ -230,6 +232,8 @@ services:
       - ../../config/egress/theme:/theme:ro
       - ${BRAINSOS_OPENBAO_APPROLE_DIR:-${BRAINSOS_CONTROL_PLANE_DIR:-${BRAINSOS_DATA_DIR:-../../data}/control_plane}/openbao_approle}:/run/secrets/openbao:ro
       - ${BRAINSOS_OPENBAO_TLS_DIR:-${BRAINSOS_CONTROL_PLANE_DIR:-${BRAINSOS_DATA_DIR:-../../data}/control_plane}/openbao_tls}/ca.crt:/etc/ssl/openbao/ca.crt:ro
+    # Bridges secrets-net (OpenBao AppRole reads) with internal-net & sandbox-net (runners)
+    # so API keys are injected in transit without giving agent runners access to OpenBao.
     networks:
       brainsos-secrets-net:
         ipv4_address: ${TOOL_EGRESS_SECRETS_IP:-172.28.4.10}

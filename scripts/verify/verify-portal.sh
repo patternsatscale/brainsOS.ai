@@ -7,36 +7,38 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
-fail_check() {
-  log_error "$*"
-  exit 1
-}
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  fail_check() { log_error "$*"; exit 1; }
+  brainsos_load_env() {
+    local env_file="${1:-${REPO_ROOT}/.env}"
+    [ -f "${env_file}" ] || fail_check "Execution precondition failed: No .env file present in repository root."
+    set -a
+    # shellcheck disable=SC1090
+    . "${env_file}"
+    set +a
+  }
+fi
+
 cd "${REPO_ROOT}"
 
 # Precondition: Rule 13
-if [ ! -f .env ]; then
-  fail_check "Execution precondition failed: No .env file present in repository root."
-fi
-
-set -a
-. ./.env
-set +a
+brainsos_load_env "${REPO_ROOT}/.env"
 
 echo -e "${BOLD}====================================================================${NC}"
 echo -e "${BOLD}brainsOS: Unified Portal & Authentik SSO Verification (Epic #247)   ${NC}"
@@ -140,29 +142,59 @@ log_success "Caddyfile ingress routes and Authentik forward_auth directives veri
 log_info "Step 5: Validating Docker Compose topology and sandboxing boundaries..."
 docker compose config -q || fail_check "Docker Compose topology configuration invalid."
 
-COMPOSE_YAML=$(docker compose config)
+COMPOSE_JSON=$(docker compose config --format json)
+COMPOSE_AUDIT=$(printf '%s' "${COMPOSE_JSON}" | python3 -c '
+import json
+import sys
 
-# Verify Caddy mounts /srv/portal
-grep "/srv/portal" <<< "${COMPOSE_YAML}" >/dev/null || \
-  fail_check "Caddy container does not mount /srv/portal."
+cfg = json.load(sys.stdin)
+services = cfg.get("services") or {}
+
+# Check Caddy /srv/portal mount
+caddy_vols = [str(v) for v in (services.get("caddy") or {}).get("volumes", [])]
+if not any("/srv/portal" in v for v in caddy_vols):
+    print("FAIL:Caddy container does not mount /srv/portal.")
+    sys.exit(0)
 
 # Verify Authentik services exist
-grep "authentik-server" <<< "${COMPOSE_YAML}" >/dev/null || fail_check "Missing authentik-server service in compose."
-grep "authentik-worker" <<< "${COMPOSE_YAML}" >/dev/null || fail_check "Missing authentik-worker service in compose."
-grep "authentik-db" <<< "${COMPOSE_YAML}" >/dev/null || fail_check "Missing authentik-db service in compose."
-grep "authentik-redis" <<< "${COMPOSE_YAML}" >/dev/null || fail_check "Missing authentik-redis service in compose."
+for req in ("authentik-server", "authentik-worker", "authentik-db", "authentik-redis"):
+    if req not in services:
+        print(f"FAIL:Missing {req} service in compose.")
+        sys.exit(0)
 
-# Verify Hermes runner port 8787
-grep "8787" <<< "${COMPOSE_YAML}" >/dev/null || fail_check "runner-hermes does not expose WebUI port 8787."
+# Verify runner-hermes exposes port 8787
+hermes_svc = services.get("runner-hermes") or {}
+hermes_ports = " ".join(str(p) for p in (hermes_svc.get("ports") or []) + (hermes_svc.get("expose") or []))
+if "8787" not in hermes_ports:
+    print("FAIL:runner-hermes does not expose WebUI port 8787.")
+    sys.exit(0)
 
 # Rule 4: Verify NO docker socket mounts in Authentik or runner containers
-if grep -E 'docker\.sock.*(authentik|runner)' <<< "${COMPOSE_YAML}" >/dev/null; then
-  fail_check "Rule 4 Violation: Docker socket mounted into Authentik or runner container."
-fi
+for svc_name, svc in services.items():
+    if "authentik" in svc_name or svc_name.startswith("runner-"):
+        vols = " ".join(str(v) for v in (svc.get("volumes") or []))
+        if "docker.sock" in vols:
+            print(f"FAIL:Rule 4 Violation: Docker socket mounted into {svc_name}.")
+            sys.exit(0)
 
-# Rule 6: Verify LiteLLM database is isolated
-if grep -E 'brainsos-(control-|infra-)?litellm-db.*(hermes|portal|authentik)' <<< "${COMPOSE_YAML}" >/dev/null; then
-  fail_check "Rule 6 Violation: LiteLLM database exposed to non-control containers."
+# Rule 6: Verify LiteLLM database and control-net stay isolated from runners/portal/authentik
+for svc_name, svc in services.items():
+    if "runner" in svc_name or "hermes" in svc_name or "portal" in svc_name or "authentik" in svc_name:
+        nets = set((svc.get("networks") or {}).keys()) if isinstance(svc.get("networks"), dict) else set(svc.get("networks") or [])
+        if "brainsos-control-net" in nets:
+            print(f"FAIL:Rule 6 Violation: {svc_name} attached to brainsos-control-net.")
+            sys.exit(0)
+        env_text = str(svc.get("environment") or "")
+        if "litellm-db" in env_text:
+            print(f"FAIL:Rule 6 Violation: LiteLLM DB referenced by {svc_name}.")
+            sys.exit(0)
+
+print("OK")
+')
+if [[ "${COMPOSE_AUDIT}" == FAIL:* ]]; then
+  fail_check "${COMPOSE_AUDIT#FAIL:}"
+elif [ "${COMPOSE_AUDIT}" != "OK" ]; then
+  fail_check "Docker Compose security audit returned unexpected result: ${COMPOSE_AUDIT}"
 fi
 
 # ------------------------------------------------------------------------------

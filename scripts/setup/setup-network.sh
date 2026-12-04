@@ -5,36 +5,41 @@
 # and registers local appliance domains in /etc/hosts with confirmation.
 # ==============================================================================
 
+# -e: abort on error, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
-# Load .env if present
+# Load .env if present (set -a exports keys for child commands).
 if [ -f "${REPO_ROOT}/.env" ]; then
   set -a
   # shellcheck disable=SC1091
@@ -44,6 +49,14 @@ fi
 
 OS="$(uname -s)"
 BRAINSOS_DOMAIN="${BRAINSOS_DOMAIN:-brainsos.local}"
+
+# Clean up temp staging files even on Ctrl-C or set -e failure.
+TEMP_HOSTS=""
+TEMP_NETPLAN=""
+_cleanup_network_tmps() {
+  rm -f "${TEMP_HOSTS:-}" "${TEMP_NETPLAN:-}"
+}
+trap _cleanup_network_tmps EXIT
 
 # ------------------------------------------------------------------------------
 # Helpers: Validation and Conversion
@@ -99,13 +112,21 @@ is_gx10_hardware() {
   if [[ "${OS}" != "Linux" ]]; then
     return 1
   fi
-  if [ -f /sys/class/dmi/id/product_name ] && grep -qi "GX10" /sys/class/dmi/id/product_name 2>/dev/null; then
-    return 0
+  if declare -F brainsos_is_gx10 >/dev/null 2>&1; then
+    brainsos_is_gx10
+    return $?
   fi
-  if [ -f /sys/class/dmi/id/sys_vendor ] && grep -qi "ASUS" /sys/class/dmi/id/sys_vendor 2>/dev/null && grep -qi "GX10" /sys/class/dmi/id/board_name 2>/dev/null; then
-    return 0
-  fi
-  if [ -d "/opt/nvidia/dgx-dashboard-service" ] || uname -r | grep -qi "nvidia"; then
+  local dmi_dir
+  for dmi_dir in /sys/class/dmi/id /sys/devices/virtual/dmi/id; do
+    if [ -f "${dmi_dir}/product_name" ] && grep -qi "GX10" "${dmi_dir}/product_name" 2>/dev/null; then
+      return 0
+    fi
+    if [ -f "${dmi_dir}/sys_vendor" ] && grep -qi "ASUS" "${dmi_dir}/sys_vendor" 2>/dev/null \
+      && [ -f "${dmi_dir}/board_name" ] && grep -qi "GX10" "${dmi_dir}/board_name" 2>/dev/null; then
+      return 0
+    fi
+  done
+  if [ -d "/opt/nvidia/dgx-dashboard-service" ] || uname -r 2>/dev/null | grep -qi "nvidia"; then
     return 0
   fi
   return 1
@@ -124,6 +145,7 @@ ARG_GATEWAY=""
 ARG_DNS=""
 ARG_DOMAIN=""
 ARG_HOSTS_IP=""
+ARG_LANGFUSE_IP=""
 
 usage() {
   cat <<EOF
@@ -151,19 +173,19 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --interface)
-      ARG_IFACE="$2"; shift 2 ;;
+      ARG_IFACE="${2:?--interface requires a name}"; shift 2 ;;
     --ip)
-      ARG_IP="$2"; shift 2 ;;
+      ARG_IP="${2:?--ip requires an IP/CIDR}"; shift 2 ;;
     --gateway)
-      ARG_GATEWAY="$2"; shift 2 ;;
+      ARG_GATEWAY="${2:?--gateway requires an IP}"; shift 2 ;;
     --dns)
-      ARG_DNS="$2"; shift 2 ;;
+      ARG_DNS="${2:?--dns requires comma-separated IPs}"; shift 2 ;;
     --domain)
-      ARG_DOMAIN="$2"; shift 2 ;;
+      ARG_DOMAIN="${2:?--domain requires a domain}"; shift 2 ;;
     --hosts-target)
-      ARG_HOSTS_IP="$2"; shift 2 ;;
+      ARG_HOSTS_IP="${2:?--hosts-target requires an IP}"; shift 2 ;;
     --langfuse-ip)
-      ARG_LANGFUSE_IP="$2"; shift 2 ;;
+      ARG_LANGFUSE_IP="${2:?--langfuse-ip requires an IP}"; shift 2 ;;
     --skip-ip)
       CONFIGURE_STATIC_IP=false; shift ;;
     --skip-hosts)
@@ -231,26 +253,26 @@ fi
 [ -z "${DETECTED_GATEWAY}" ] && DETECTED_GATEWAY="192.168.1.1"
 
 # ------------------------------------------------------------------------------
-# 2. Interactive Prompts (with pre-filled defaults)
+# 2. Interactive Prompts (skipped when -y / --yes is set)
 # ------------------------------------------------------------------------------
 
 # 2A. Static IP Parameters
-SELECTED_IFACE="${ARG_IFACE:-$DETECTED_IFACE}"
-SELECTED_IP="${ARG_IP:-$DETECTED_IP_CIDR}"
-SELECTED_GATEWAY="${ARG_GATEWAY:-$DETECTED_GATEWAY}"
-SELECTED_DNS="${ARG_DNS:-$DETECTED_DNS}"
-SELECTED_DOMAIN="${ARG_DOMAIN:-$BRAINSOS_DOMAIN}"
+SELECTED_IFACE="${ARG_IFACE:-${DETECTED_IFACE:-eth0}}"
+SELECTED_IP="${ARG_IP:-${DETECTED_IP_CIDR:-192.168.1.150/24}}"
+SELECTED_GATEWAY="${ARG_GATEWAY:-${DETECTED_GATEWAY}}"
+SELECTED_DNS="${ARG_DNS:-${DETECTED_DNS}}"
+SELECTED_DOMAIN="${ARG_DOMAIN:-${BRAINSOS_DOMAIN}}"
 
-if [ "${CONFIGURE_STATIC_IP}" = true ]; then
+if [ "${CONFIGURE_STATIC_IP}" = true ] && [ "${AUTO_CONFIRM}" != true ]; then
   if [ -z "${ARG_IFACE}" ]; then
-    read -r -p "Network Interface to configure [${DETECTED_IFACE:-eth0}]: " input_iface
-    SELECTED_IFACE="${input_iface:-${DETECTED_IFACE:-eth0}}"
+    read -r -p "Network Interface to configure [${SELECTED_IFACE}]: " input_iface
+    SELECTED_IFACE="${input_iface:-${SELECTED_IFACE}}"
   fi
 
   if [ -z "${ARG_IP}" ]; then
     while true; do
-      read -r -p "Static IP with CIDR (e.g. 192.168.1.150/24) [${DETECTED_IP_CIDR:-192.168.1.150/24}]: " input_ip
-      candidate_ip="${input_ip:-${DETECTED_IP_CIDR:-192.168.1.150/24}}"
+      read -r -p "Static IP with CIDR (e.g. 192.168.1.150/24) [${SELECTED_IP}]: " input_ip
+      candidate_ip="${input_ip:-${SELECTED_IP}}"
       if is_valid_cidr "${candidate_ip}"; then
         SELECTED_IP="${candidate_ip}"
         break
@@ -281,7 +303,7 @@ fi
 
 # 2B. Local Domain & /etc/hosts Parameters
 if [ "${CONFIGURE_HOSTS}" = true ]; then
-  if [ -z "${ARG_DOMAIN}" ]; then
+  if [ -z "${ARG_DOMAIN}" ] && [ "${AUTO_CONFIRM}" != true ]; then
     read -r -p "Local Domain Suffix [${SELECTED_DOMAIN}]: " input_domain
     SELECTED_DOMAIN="${input_domain:-$SELECTED_DOMAIN}"
   fi
@@ -290,18 +312,22 @@ if [ "${CONFIGURE_HOSTS}" = true ]; then
   PLAIN_STATIC_IP="${SELECTED_IP%/*}"
 
   if [ -z "${ARG_HOSTS_IP}" ]; then
-    echo ""
-    echo "Choose IP mapping destination for '${SELECTED_DOMAIN}' in /etc/hosts:"
-    echo "  1) 127.0.0.1  (Local loopback - recommended if services run locally)"
-    if [ "${CONFIGURE_STATIC_IP}" = true ] && [ -n "${PLAIN_STATIC_IP}" ]; then
-      echo "  2) ${PLAIN_STATIC_IP} (Static appliance IP - allows other LAN clients to resolve host)"
-    fi
-    read -r -p "Selection [1]: " hosts_choice
-    hosts_choice="${hosts_choice:-1}"
-    if [ "${hosts_choice}" = "2" ] && [ -n "${PLAIN_STATIC_IP}" ]; then
-      SELECTED_HOSTS_IP="${PLAIN_STATIC_IP}"
-    else
+    if [ "${AUTO_CONFIRM}" = true ]; then
       SELECTED_HOSTS_IP="127.0.0.1"
+    else
+      echo ""
+      echo "Choose IP mapping destination for '${SELECTED_DOMAIN}' in /etc/hosts:"
+      echo "  1) 127.0.0.1  (Local loopback - recommended if services run locally)"
+      if [ "${CONFIGURE_STATIC_IP}" = true ] && [ -n "${PLAIN_STATIC_IP}" ]; then
+        echo "  2) ${PLAIN_STATIC_IP} (Static appliance IP - allows other LAN clients to resolve host)"
+      fi
+      read -r -p "Selection [1]: " hosts_choice
+      hosts_choice="${hosts_choice:-1}"
+      if [ "${hosts_choice}" = "2" ] && [ -n "${PLAIN_STATIC_IP}" ]; then
+        SELECTED_HOSTS_IP="${PLAIN_STATIC_IP}"
+      else
+        SELECTED_HOSTS_IP="127.0.0.1"
+      fi
     fi
   else
     SELECTED_HOSTS_IP="${ARG_HOSTS_IP}"
@@ -378,7 +404,7 @@ fi
 # 4A. Apply /etc/hosts Entries
 if [ "${CONFIGURE_HOSTS}" = true ]; then
   log_info "Configuring /etc/hosts..."
-  
+
   # Create timestamped backup of /etc/hosts
   HOSTS_BACKUP="/etc/hosts.bak.${TIMESTAMP}"
   log_info "Backing up /etc/hosts to ${HOSTS_BACKUP}..."
@@ -387,13 +413,16 @@ if [ "${CONFIGURE_HOSTS}" = true ]; then
   HOSTS_BLOCK_START="# --- BEGIN BRAINSOS DOMAINS ---"
   HOSTS_BLOCK_END="# --- END BRAINSOS DOMAINS ---"
   HOSTS_LANGFUSE_IP="${ARG_LANGFUSE_IP:-$SELECTED_HOSTS_IP}"
-  # Dynamically discover all fleet agent subdomains from config/agents.yaml
+  # Dynamically discover fleet agent subdomains from live settings/agents.yaml (or default_settings fallback).
+  AGENTS_MANIFEST="${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}/settings/agents.yaml"
+  [ ! -f "${AGENTS_MANIFEST}" ] && AGENTS_MANIFEST="${REPO_ROOT}/config/default_settings/agents.yaml"
+  [ ! -f "${AGENTS_MANIFEST}" ] && AGENTS_MANIFEST="${REPO_ROOT}/config/agents.yaml"
   DYNAMIC_AGENT_DOMAINS=""
-  if [ -f "${REPO_ROOT}/config/agents.yaml" ]; then
-    while read -r sub; do
+  if [ -f "${AGENTS_MANIFEST}" ]; then
+    while IFS= read -r sub; do
       [ -z "${sub}" ] && continue
       DYNAMIC_AGENT_DOMAINS="${DYNAMIC_AGENT_DOMAINS} ${sub} api.${sub}"
-    done < <(grep -E '^[[:space:]]*subdomain:' "${REPO_ROOT}/config/agents.yaml" | awk '{print $2}' | tr -d '"' | tr -d "'")
+    done < <(grep -E '^[[:space:]]*subdomain:' "${AGENTS_MANIFEST}" | awk '{print $2}' | tr -d '"' | tr -d "'")
   fi
   FLEET_DOMAINS="hermes.${SELECTED_DOMAIN} api.hermes.${SELECTED_DOMAIN} proxy.${SELECTED_DOMAIN} memory.${SELECTED_DOMAIN} github-proxy.${SELECTED_DOMAIN} efw.${SELECTED_DOMAIN} firewall.${SELECTED_DOMAIN}${DYNAMIC_AGENT_DOMAINS}"
   if is_gx10_hardware; then
@@ -419,6 +448,7 @@ if [ "${CONFIGURE_HOSTS}" = true ]; then
   $SUDO cp "${TEMP_HOSTS}" /etc/hosts
   $SUDO chmod 644 /etc/hosts
   rm -f "${TEMP_HOSTS}"
+  TEMP_HOSTS=""
   log_success "Updated /etc/hosts with brainsOS domain entries."
 fi
 
@@ -486,6 +516,7 @@ EOF
       $SUDO cp "${TEMP_NETPLAN}" "${BRAINSOS_NETPLAN_FILE}"
       $SUDO chmod 600 "${BRAINSOS_NETPLAN_FILE}"
       rm -f "${TEMP_NETPLAN}"
+      TEMP_NETPLAN=""
 
       log_info "Validating Netplan configuration..."
       if $SUDO netplan generate; then
@@ -526,6 +557,7 @@ EOF
 
     # Find the macOS service name corresponding to the interface
     SERVICE_NAME=""
+    current_service=""
     while IFS= read -r line; do
       if [[ "$line" =~ ^Hardware\ Port:\ (.*) ]]; then
         current_service="${BASH_REMATCH[1]}"

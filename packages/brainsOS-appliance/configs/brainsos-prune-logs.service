@@ -1,3 +1,4 @@
+# Oneshot maintenance unit invoked by brainsos-prune-logs.timer to cap Docker/journal disk usage.
 [Unit]
 Description=brainsOS Automated Log Rotation & Disk Retention
 Documentation=https://brainsos.ai

@@ -15,6 +15,13 @@ export interface EmailIngressFlowInput {
   zoneName: string;
 }
 
+/**
+ * Flow 2: Multi-Stage Inbound Email Ingress (Claim-Check Pattern).
+ *   1. AWS SES writes the raw MIME email to S3 `raw/` and triggers the Sanitizer Lambda.
+ *   2. The Lambda verifies SPF/DKIM/DMARC, sender allowlist, HTML normalization, and prompt-injection checks.
+ *   3. Approved emails are stored in S3 `approved/<id>.json` and a small pointer ("claim check")
+ *      is sent to SQS so large attachments never exceed SQS's 256 KB message size limit.
+ */
 export function setupEmailIngressFlow(input: EmailIngressFlowInput) {
   const { stage, ingressDomains, sesDomains, zoneId, zoneName } = input;
   const cleanStage = stage.toLowerCase().replace(/[^a-zA-Z0-9]/g, "-");
@@ -61,6 +68,7 @@ export function setupEmailIngressFlow(input: EmailIngressFlowInput) {
   });
 
   // 5. SES Trigger Permission & Receipt Rule Set with Authoritative Verdicts
+  // Pin `sourceAccount` so only our AWS account's SES service can invoke the sanitizer Lambda.
   const caller = aws.getCallerIdentityOutput({});
   const sesPermission = new aws.lambda.Permission(
     `BrainsOSMailSanitizerSesPerm-${cleanStage}`,
@@ -80,7 +88,7 @@ export function setupEmailIngressFlow(input: EmailIngressFlowInput) {
     [ingressBucket.bucketPolicy, sesPermission]
   );
 
-  // 7. Local Workstation Worker IAM Policy & Credentials (Least Privilege)
+  // 6. Local Workstation Worker IAM Policy & Credentials (Least Privilege)
   const workerCreds = createMailWorkerCredentials(
     stage,
     ingressBucket.bucketArn,

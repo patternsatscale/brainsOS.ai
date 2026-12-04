@@ -7,29 +7,22 @@
 
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 fi
 
 cd "${REPO_ROOT}"
@@ -56,20 +49,19 @@ if [ ! -d "${MEMORIES_DIR}" ] && [ -d "${REPO_ROOT}/data/memories" ]; then
   MEMORIES_DIR="${REPO_ROOT}/data/memories"
 fi
 
-if [ -f "${REPO_ROOT}/config/agents.local.yaml" ]; then
-  MANIFEST_FILE="${REPO_ROOT}/config/agents.local.yaml"
-elif [ -f "${REPO_ROOT}/config/agents.override.yaml" ]; then
-  MANIFEST_FILE="${REPO_ROOT}/config/agents.override.yaml"
+if [ -f "${REPO_ROOT}/data/settings/agents.yaml" ]; then
+  MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
 elif [ -f "${REPO_ROOT}/../data/settings/agents.yaml" ]; then
   MANIFEST_FILE="${REPO_ROOT}/../data/settings/agents.yaml"
-elif [ -f "${REPO_ROOT}/data/settings/agents.yaml" ]; then
-  MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
 elif [ -f "${REPO_ROOT}/config/default_settings/agents.yaml" ]; then
   MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
 else
-  MANIFEST_FILE="${REPO_ROOT}/config/agents.yaml"
+  MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
 fi
-PRIMARY_AGENT_ID=$(python3 -c 'import sys, yaml; m = yaml.safe_load(open(sys.argv[1])); print(m.get("agents", [{}])[0].get("id", "primary"))' "${MANIFEST_FILE}" 2>/dev/null || echo "primary")
+PRIMARY_AGENT_ID=$(python3 -c 'import sys, yaml
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    m = yaml.safe_load(fh) or {}
+print(m.get("agents", [{}])[0].get("id", "primary"))' "${MANIFEST_FILE}" 2>/dev/null || echo "primary")
 
 # Multi-tenant directory alignment & service detection
 AGENTS_DIR="${BRAINSOS_AGENTS_DIR:-${BRAINSOS_DATA_DIR:-./data}/agents}"
@@ -248,9 +240,21 @@ fi
 # ------------------------------------------------------------------------------
 # 3. Verify Memory Plane Purity Enforcement
 # ------------------------------------------------------------------------------
-log_info "Auditing memory purity across ${MEMORIES_DIR}..."
+MEMORY_SCAN_TARGETS=()
+[ -d "${MEMORIES_DIR}" ] && MEMORY_SCAN_TARGETS+=("${MEMORIES_DIR}")
+if [ -d "${AGENTS_DIR}" ]; then
+  while IFS= read -r _mem_dir; do
+    [ -n "${_mem_dir}" ] && MEMORY_SCAN_TARGETS+=("${_mem_dir}")
+  done < <(find "${AGENTS_DIR}" -mindepth 2 -maxdepth 2 -type d -name "memories" 2>/dev/null || true)
+fi
 
-FORBIDDEN_FILES=$(find "${MEMORIES_DIR}" -type f ! -name "*.md" ! -name ".*" ! -name "subagents.json" 2>/dev/null || true)
+log_info "Auditing memory purity across ${MEMORY_SCAN_TARGETS[*]:-${MEMORIES_DIR}}..."
+
+if [ "${#MEMORY_SCAN_TARGETS[@]}" -gt 0 ]; then
+  FORBIDDEN_FILES=$(find "${MEMORY_SCAN_TARGETS[@]}" -type f ! -name "*.md" ! -name ".*" ! -name "subagents.json" 2>/dev/null || true)
+else
+  FORBIDDEN_FILES=""
+fi
 if [ -n "${FORBIDDEN_FILES}" ]; then
   log_error "Memory purity violation! Non-markdown files detected in memory plane:"
   echo "${FORBIDDEN_FILES}"
@@ -258,7 +262,11 @@ if [ -n "${FORBIDDEN_FILES}" ]; then
 fi
 
 # Ensure no hidden database, editor, or cache folders
-FORBIDDEN_DIRS=$(find "${MEMORIES_DIR}" -type d \( -name "__pycache__" -o -name "node_modules" -o -name ".cache" -o -name ".vscode" \) 2>/dev/null || true)
+if [ "${#MEMORY_SCAN_TARGETS[@]}" -gt 0 ]; then
+  FORBIDDEN_DIRS=$(find "${MEMORY_SCAN_TARGETS[@]}" -type d \( -name "__pycache__" -o -name "node_modules" -o -name ".cache" -o -name ".vscode" \) 2>/dev/null || true)
+else
+  FORBIDDEN_DIRS=""
+fi
 if [ -n "${FORBIDDEN_DIRS}" ]; then
   log_error "Memory purity violation! Forbidden directory detected:"
   echo "${FORBIDDEN_DIRS}"
@@ -279,8 +287,9 @@ fi
 
 log_info "Auditing ${TARGET_CONTAINER} container security profile..."
 
-# Assert non-root UID
-CONTAINER_UID=$(docker exec -T "${TARGET_CONTAINER}" id -u 2>/dev/null || echo "1000")
+# Assert non-root UID (`docker exec` has no `-T` flag unlike `docker compose exec`;
+# fail closed to "unknown" rather than defaulting to "1000" if inspection fails).
+CONTAINER_UID=$(docker exec "${TARGET_CONTAINER}" id -u 2>/dev/null || echo "unknown")
 if [ "${CONTAINER_UID}" == "1000" ]; then
   log_success "${TARGET_CONTAINER} container running strictly as unprivileged UID 1000."
 else
@@ -288,18 +297,27 @@ else
   exit 1
 fi
 
-# Assert Docker socket is NOT present
+# Assert Docker socket is NOT present (fail closed if probe itself cannot run)
 log_info "Verifying absence of host Docker socket in ${TARGET_CONTAINER}..."
-if docker exec -T "${TARGET_CONTAINER}" ls -l /var/run/docker.sock >/dev/null 2>&1; then
+SOCK_PROBE=$(docker exec "${TARGET_CONTAINER}" sh -c 'if [ -e /var/run/docker.sock ]; then echo present; else echo absent; fi' 2>/dev/null || echo "probe_error")
+if [ "${SOCK_PROBE}" = "absent" ]; then
+  log_success "Docker socket is strictly absent from ${TARGET_CONTAINER} container."
+elif [ "${SOCK_PROBE}" = "present" ]; then
   log_error "SECURITY VIOLATION: Docker socket is present inside ${TARGET_CONTAINER} container!"
   exit 1
 else
-  log_success "Docker socket is strictly absent from ${TARGET_CONTAINER} container."
+  log_error "Docker socket audit failed inside ${TARGET_CONTAINER} (${SOCK_PROBE}); failing closed."
+  exit 1
 fi
 
-# Assert NOT connected to brainsos-control-net
+# Assert NOT connected to brainsos-control-net.
+# Why: Fail closed if `docker inspect` itself errors rather than falling back to
+# an empty string, which would otherwise look like "no forbidden networks".
 log_info "Verifying control plane database network isolation..."
-TARGET_NETWORKS=$(docker inspect "${TARGET_CONTAINER}" --format '{{range $net, $conf := .NetworkSettings.Networks}}{{$net}} {{end}}' 2>/dev/null || echo "")
+if ! TARGET_NETWORKS=$(docker inspect "${TARGET_CONTAINER}" --format '{{range $net, $conf := .NetworkSettings.Networks}}{{$net}} {{end}}' 2>/dev/null); then
+  log_error "Network isolation audit failed for ${TARGET_CONTAINER} (docker inspect failed); failing closed."
+  exit 1
+fi
 if echo "${TARGET_NETWORKS}" | grep -qE "brainsos-(control|litellm)-net"; then
   log_error "SECURITY VIOLATION: ${TARGET_CONTAINER} is attached to control plane database network!"
   exit 1

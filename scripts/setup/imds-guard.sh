@@ -12,27 +12,26 @@
 #   - Host processes use OUTPUT and are unaffected.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-}"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-fi
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || cd "${SCRIPT_DIR}/../.." && pwd)}"
 fi
 
 show_help() {
@@ -336,6 +335,8 @@ if route53_tls_enabled; then
   fi
 fi
 
+# Empty-array expansion under `set -u`: plain "${ARR[@]}" crashes in Bash 3.2/4.x
+# when ARR is empty; "${ARR[@]+"${ARR[@]}"}" expands only if at least 1 item exists.
 ALLOWED_IMDS_IPS=()
 for ip in "${LITELLM_IPS[@]+"${LITELLM_IPS[@]}"}" "${CADDY_IMDS_IPS[@]+"${CADDY_IMDS_IPS[@]}"}"; do
   append_unique_ip "${ip}" ALLOWED_IMDS_IPS
@@ -344,7 +345,7 @@ done
 # 2. Discover brainsos-internal-net bridge & WAN-egress-authorized container IPs (route agent WAN via tool-egress-proxy:8082)
 INTERNAL_BRIDGE="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' brainsos-internal-net 2>/dev/null || true)"
 INTERNAL_BRIDGE="$(printf '%s' "${INTERNAL_BRIDGE}" | awk '{print $1}')"
-if [[ ! "${INTERNAL_BRIDGE}" =~ ^(br-[a-zA-Z0-9_-]{1,12}|docker0)$ ]]; then
+if ! is_valid_bridge_name "${INTERNAL_BRIDGE}"; then
   INTERNAL_BRIDGE="${BRAINSOS_INTERNAL_BRIDGE:-br-internal}"
 fi
 
@@ -404,56 +405,54 @@ if docker ps --format '{{.Names}}' 2>/dev/null | grep -qw "brainsos-agent-mail-i
   append_unique_ip "${MAIL_INGRESS_IP}" EGRESS_ALLOWED_IPS
 fi
 
+# Create a chain (suppressing EEXIST in live mode) and flush it before adding rules.
+ensure_fresh_chain() {
+  local runner="$1" bin="$2" chain="$3"
+  if [ "${DRY_RUN}" = true ]; then
+    "${runner}" -N "${chain}"
+  else
+    "${bin}" -N "${chain}" 2>/dev/null || true
+  fi
+  "${runner}" -F "${chain}"
+}
+
 case "${ACTION}" in
   apply)
     log_info "Applying IMDS & link-local/WAN egress container isolation guards (BRAINSOS-IMDS, BRAINSOS-EGRESS, BRAINSOS-LINKLOCAL)..."
-    if [ "${DRY_RUN}" = true ]; then
-      run_ipt -N BRAINSOS-IMDS
-      run_ipt -F BRAINSOS-IMDS
-      for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          run_ipt -A BRAINSOS-IMDS -s "${ip}/32" -j RETURN
-        fi
-      done
-      run_ipt -A BRAINSOS-IMDS -j DROP
+    ensure_fresh_chain run_ipt iptables BRAINSOS-IMDS
+    for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
+      [ -n "${ip}" ] && run_ipt -A BRAINSOS-IMDS -s "${ip}/32" -j RETURN
+    done
+    run_ipt -A BRAINSOS-IMDS -j DROP
 
-      # Restrict brainsos-internal-net WAN egress exclusively to tool-egress-proxy:8082 (+ caddy/active mail-ingress)
-      run_ipt -N BRAINSOS-EGRESS
-      run_ipt -F BRAINSOS-EGRESS
-      run_ipt -A BRAINSOS-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-      run_ipt -A BRAINSOS-EGRESS -o "${INTERNAL_BRIDGE}" -j RETURN
-      for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          run_ipt -A BRAINSOS-EGRESS -s "${ip}/32" -d 169.254.169.254/32 -j RETURN
-        fi
-      done
-      run_ipt -A BRAINSOS-EGRESS -d 169.254.0.0/16 -j DROP
-      for ip in "${EGRESS_ALLOWED_IPS[@]+"${EGRESS_ALLOWED_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          run_ipt -A BRAINSOS-EGRESS -s "${ip}/32" -j RETURN
-        fi
-      done
-      run_ipt -A BRAINSOS-EGRESS -j DROP
+    # Restrict brainsos-internal-net WAN egress exclusively to tool-egress-proxy:8082 (+ caddy/active mail-ingress)
+    ensure_fresh_chain run_ipt iptables BRAINSOS-EGRESS
+    run_ipt -A BRAINSOS-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    run_ipt -A BRAINSOS-EGRESS -o "${INTERNAL_BRIDGE}" -j RETURN
+    for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
+      [ -n "${ip}" ] && run_ipt -A BRAINSOS-EGRESS -s "${ip}/32" -d 169.254.169.254/32 -j RETURN
+    done
+    run_ipt -A BRAINSOS-EGRESS -d 169.254.0.0/16 -j DROP
+    for ip in "${EGRESS_ALLOWED_IPS[@]+"${EGRESS_ALLOWED_IPS[@]}"}"; do
+      [ -n "${ip}" ] && run_ipt -A BRAINSOS-EGRESS -s "${ip}/32" -j RETURN
+    done
+    run_ipt -A BRAINSOS-EGRESS -j DROP
 
-      # Drop 169.254.0.0/16 (IMDSv4, ECS task metadata 169.254.170.2, link-local) across all other Docker bridges
-      run_ipt -N BRAINSOS-LINKLOCAL
-      run_ipt -F BRAINSOS-LINKLOCAL
-      for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          run_ipt -A BRAINSOS-LINKLOCAL -s "${ip}/32" -d 169.254.169.254/32 -j RETURN
-        fi
-      done
-      run_ipt -A BRAINSOS-LINKLOCAL -d 169.254.0.0/16 -j DROP
+    # Drop 169.254.0.0/16 (IMDSv4, ECS task metadata 169.254.170.2, link-local) across all other Docker bridges
+    ensure_fresh_chain run_ipt iptables BRAINSOS-LINKLOCAL
+    for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
+      [ -n "${ip}" ] && run_ipt -A BRAINSOS-LINKLOCAL -s "${ip}/32" -d 169.254.169.254/32 -j RETURN
+    done
+    run_ipt -A BRAINSOS-LINKLOCAL -d 169.254.0.0/16 -j DROP
 
-      ensure_docker_user_order iptables "169.254.169.254/32" BRAINSOS-IMDS BRAINSOS-EGRESS
-      ensure_linklocal_jumps
+    ensure_docker_user_order iptables "169.254.169.254/32" BRAINSOS-IMDS BRAINSOS-EGRESS
+    ensure_linklocal_jumps
 
-      # IPv6 EC2 IMDS (fd00:ec2::254/128) & internal-net WAN egress DROP
-      run_ip6t -N BRAINSOS-IMDS6
-      run_ip6t -F BRAINSOS-IMDS6
+    # IPv6 EC2 IMDS (fd00:ec2::254/128) & internal-net WAN egress DROP
+    if [ "${DRY_RUN}" = true ] || command -v ip6tables >/dev/null 2>&1; then
+      ensure_fresh_chain run_ip6t ip6tables BRAINSOS-IMDS6
       run_ip6t -A BRAINSOS-IMDS6 -j DROP
-      run_ip6t -N BRAINSOS-EGRESS6
-      run_ip6t -F BRAINSOS-EGRESS6
+      ensure_fresh_chain run_ip6t ip6tables BRAINSOS-EGRESS6
       run_ip6t -A BRAINSOS-EGRESS6 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
       run_ip6t -A BRAINSOS-EGRESS6 -o "${INTERNAL_BRIDGE}" -j RETURN
       run_ip6t -A BRAINSOS-EGRESS6 -j DROP
@@ -462,56 +461,9 @@ case "${ACTION}" in
       else
         run_ip6t -N DOCKER-USER
       fi
-    else
-      iptables -N BRAINSOS-IMDS 2>/dev/null || true
-      iptables -F BRAINSOS-IMDS
-      for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          iptables -A BRAINSOS-IMDS -s "${ip}/32" -j RETURN
-        fi
-      done
-      iptables -A BRAINSOS-IMDS -j DROP
+    fi
 
-      iptables -N BRAINSOS-EGRESS 2>/dev/null || true
-      iptables -F BRAINSOS-EGRESS
-      iptables -A BRAINSOS-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-      iptables -A BRAINSOS-EGRESS -o "${INTERNAL_BRIDGE}" -j RETURN
-      for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          iptables -A BRAINSOS-EGRESS -s "${ip}/32" -d 169.254.169.254/32 -j RETURN
-        fi
-      done
-      iptables -A BRAINSOS-EGRESS -d 169.254.0.0/16 -j DROP
-      for ip in "${EGRESS_ALLOWED_IPS[@]+"${EGRESS_ALLOWED_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          iptables -A BRAINSOS-EGRESS -s "${ip}/32" -j RETURN
-        fi
-      done
-      iptables -A BRAINSOS-EGRESS -j DROP
-
-      iptables -N BRAINSOS-LINKLOCAL 2>/dev/null || true
-      iptables -F BRAINSOS-LINKLOCAL
-      for ip in "${ALLOWED_IMDS_IPS[@]+"${ALLOWED_IMDS_IPS[@]}"}"; do
-        if [ -n "${ip}" ]; then
-          iptables -A BRAINSOS-LINKLOCAL -s "${ip}/32" -d 169.254.169.254/32 -j RETURN
-        fi
-      done
-      iptables -A BRAINSOS-LINKLOCAL -d 169.254.0.0/16 -j DROP
-
-      ensure_docker_user_order iptables "169.254.169.254/32" BRAINSOS-IMDS BRAINSOS-EGRESS
-      ensure_linklocal_jumps
-
-      if command -v ip6tables >/dev/null 2>&1; then
-        ip6tables -N BRAINSOS-IMDS6 2>/dev/null || true
-        ip6tables -F BRAINSOS-IMDS6
-        ip6tables -A BRAINSOS-IMDS6 -j DROP
-        ip6tables -N BRAINSOS-EGRESS6 2>/dev/null || true
-        ip6tables -F BRAINSOS-EGRESS6
-        ip6tables -A BRAINSOS-EGRESS6 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-        ip6tables -A BRAINSOS-EGRESS6 -o "${INTERNAL_BRIDGE}" -j RETURN
-        ip6tables -A BRAINSOS-EGRESS6 -j DROP
-        ensure_docker_user_order ip6tables "fd00:ec2::254/128" BRAINSOS-IMDS6 BRAINSOS-EGRESS6
-      fi
+    if [ "${DRY_RUN}" != true ]; then
       log_info "Active BRAINSOS-IMDS rules:"
       iptables -S BRAINSOS-IMDS
       log_info "Active BRAINSOS-EGRESS rules:"

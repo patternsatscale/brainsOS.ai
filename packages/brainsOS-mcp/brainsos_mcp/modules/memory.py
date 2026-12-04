@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ if TYPE_CHECKING:
 _MAIL_SESSION_RE = re.compile(r"^mail-([a-z0-9_-]+)-")
 _SAFE_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _OKF_CATEGORIES = frozenset({"knowledge", "logs", "rules", "research", "notes", "people", "threads"})
+logger = logging.getLogger("brainsos_mcp")
 
 
 def get_memory_root() -> str:
@@ -39,12 +41,6 @@ def get_memory_root() -> str:
     for c in candidates:
         if c and os.path.isdir(c):
             return os.path.abspath(c)
-    if os.path.isdir("/data/agents"):
-        return "/data/agents"
-    if os.path.isdir("/data/agent_memories"):
-        return "/data/agent_memories"
-    if os.path.isdir("/memories"):
-        return "/memories"
     return os.environ.get("BRAINSOS_MEMORY_ROOT") or "/data/agents"
 
 
@@ -67,6 +63,8 @@ def _get_known_agents(base_root: str) -> list[str]:
 
 def _detect_active_hermes_agent(base_root: str, known_agents: list[str]) -> str:
     """Detect active tenant agent from Hermes state.db if running inside a shared runner."""
+    # Note: base_root parameter is preserved for existing caller/test signature compatibility.
+    _ = base_root
     hermes_home = os.environ.get("HERMES_HOME", "/opt/data")
     db_path = os.path.join(hermes_home, "state.db")
     if not os.path.isfile(db_path):
@@ -74,24 +72,43 @@ def _detect_active_hermes_agent(base_root: str, known_agents: list[str]) -> str:
     try:
         import sqlite3
 
+        # Open with URI ?mode=ro and short timeout so we never take write locks on Hermes's state.db.
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
-        cur = con.cursor()
-        row = cur.execute(
-            "SELECT id FROM sessions ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 1"
-        ).fetchone()
-        con.close()
+        try:
+            cur = con.cursor()
+            row = cur.execute(
+                "SELECT id FROM sessions ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            con.close()
         if not row or not row[0]:
             return ""
         session_id = str(row[0]).strip().lower()
+        # Anchored to '^mail-([a-z0-9_-]+)-' so substring spoofing (e.g.
+        # 'chat-other-alice-thread-1') cannot misattribute a session to another tenant.
         if not _MAIL_SESSION_RE.match(session_id):
             return ""
+        # Check longest agent IDs first to prevent prefix shadowing ('alice' matching 'alice-bot').
         for agent in sorted(known_agents, key=len, reverse=True):
             clean_agent = agent.strip().lower()
             if clean_agent and session_id.startswith(f"mail-{clean_agent}-"):
                 return agent
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Unable to infer active Hermes agent from %s: %s", db_path, exc)
     return ""
+
+
+def _resolve_safe_subdir(parent_real: str, child_name: str, label: str, tenant_id: str) -> str:
+    """Join child_name under parent_real while rejecting symlinks and path escapes."""
+    # Reject symlinks up front via islink(), then verify realpath() + commonpath()
+    # keeps the resolved directory strictly inside parent_real (never equal to parent_real).
+    raw_dir = os.path.join(parent_real, child_name)
+    if os.path.islink(raw_dir):
+        raise PermissionError(f"Symlinked {label} directory rejected: '{tenant_id}'.")
+    resolved_dir = os.path.realpath(raw_dir)
+    if os.path.commonpath([parent_real, resolved_dir]) != parent_real or resolved_dir == parent_real:
+        raise PermissionError(f"Invalid {label} directory traversal: '{tenant_id}'")
+    return resolved_dir
 
 
 def resolve_tenant_memory_target(rel_path: str, agent_id: str = "") -> tuple[str, str]:
@@ -101,9 +118,10 @@ def resolve_tenant_memory_target(rel_path: str, agent_id: str = "") -> tuple[str
     the environment, strictly rejects cross-tenant path prefixes or agent_id overrides.
     """
     base_root = get_memory_root()
+    # Normalize slashes and strip optional 'agents/' / 'memories/' wrappers, then reject
+    # any '..' traversal segment before tenant lookup (blocks 'research/../../bob/secret.md').
     norm_path = rel_path.strip().replace("\\", "/").lstrip("/")
 
-    # Strip leading 'agents/' and 'memories/' before cross-tenant prefix evaluation
     if norm_path.startswith("agents/"):
         norm_path = norm_path[len("agents/") :].lstrip("/")
     if norm_path.startswith("memories/"):
@@ -112,6 +130,8 @@ def resolve_tenant_memory_target(rel_path: str, agent_id: str = "") -> tuple[str
     if ".." in [seg for seg in norm_path.split("/") if seg]:
         raise PermissionError(f"Path traversal denied in memory path '{rel_path}'.")
 
+    # Tenant pinning: inside an ephemeral per-tenant sandbox, the host pins
+    # BRAINSOS_AGENT_ID so the agent cannot pivot to another tenant via agent_id or path prefix.
     pinned_agent = (
         os.environ.get("BRAINSOS_AGENT_ID")
         or os.environ.get("AGENT_ID")
@@ -184,28 +204,16 @@ def resolve_tenant_memory_target(rel_path: str, agent_id: str = "") -> tuple[str
 
     # If target_agent is resolved:
     if target_agent:
-        # Ephemeral single-tenant mount (e.g. /data/agents/<tenant>/memories:/memories:rw)
+        # Ephemeral single-tenant mount (e.g. /data/agents/<tenant>/memories:/memories:rw):
+        # return base_root directly instead of doubling to /memories/<tenant>/memories.
         if os.path.basename(os.path.normpath(base_root)) == "memories" and not known_agents:
             target_dir = os.path.realpath(base_root)
             os.makedirs(target_dir, exist_ok=True)
             return target_dir, norm_path
 
         real_base = os.path.realpath(base_root)
-        raw_agent_dir = os.path.join(real_base, target_agent)
-        if os.path.islink(raw_agent_dir):
-            raise PermissionError(f"Symlinked tenant agent directory rejected: '{target_agent}'.")
-
-        agent_dir = os.path.realpath(raw_agent_dir)
-        if os.path.commonpath([real_base, agent_dir]) != real_base or agent_dir == real_base:
-            raise PermissionError(f"Invalid tenant agent directory traversal: '{target_agent}'")
-
-        raw_target_dir = os.path.join(agent_dir, "memories")
-        if os.path.islink(raw_target_dir):
-            raise PermissionError(f"Symlinked tenant memories directory rejected: '{target_agent}'.")
-
-        target_dir = os.path.realpath(raw_target_dir)
-        if os.path.commonpath([agent_dir, target_dir]) != agent_dir or target_dir == agent_dir:
-            raise PermissionError(f"Invalid tenant memories directory traversal: '{target_agent}'")
+        agent_dir = _resolve_safe_subdir(real_base, target_agent, "tenant agent", target_agent)
+        target_dir = _resolve_safe_subdir(agent_dir, "memories", "tenant memories", target_agent)
 
         os.makedirs(target_dir, exist_ok=True)
         return target_dir, norm_path

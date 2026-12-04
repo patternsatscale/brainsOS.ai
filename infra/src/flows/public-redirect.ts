@@ -12,6 +12,11 @@ export interface PublicRedirectFlowInput {
   createZone: boolean;
 }
 
+/**
+ * Flow 1: Public Split-Horizon DNS & CloudFront 302 Redirect.
+ * Provisions the Route 53 hosted zone, an edge CloudFront redirect for public
+ * web traffic, and least-privilege Caddy ACME DNS-01 IAM credentials for the appliance.
+ */
 export function setupPublicRedirectFlow(input: PublicRedirectFlowInput) {
   const { zoneName, subdomain, redirectUrl, createZone } = input;
   const fullDomain = `${subdomain}.${zoneName}`;

@@ -161,3 +161,39 @@ Custom body
     assert skill.description == "Proprietary override skill"
     assert skill.source_type == SkillSourceType.DATA
 
+
+def test_discover_logs_warning_on_invalid_skill(tmp_path: Path, caplog):
+    import logging
+
+    from brainsos_skills.loader import discover_skills_in_dir
+
+    bad_dir = tmp_path / "broken-skill"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "SKILL.md").write_text("---\nname: Bad_Name\ndescription: x\n---\nbody\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="brainsos_skills"):
+        skills = discover_skills_in_dir(tmp_path)
+
+    assert skills == []
+    assert any("Skipping invalid skill file" in rec.message for rec in caplog.records)
+
+
+def test_cli_validate_fails_on_invalid_skill(tmp_path: Path):
+    import argparse
+
+    from brainsos_skills.cli import cmd_validate
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert cmd_validate(argparse.Namespace(path=str(empty_dir))) == 0
+
+    valid_dir = tmp_path / "valid" / "good-skill"
+    valid_dir.mkdir(parents=True)
+    (valid_dir / "SKILL.md").write_text("---\nname: good-skill\ndescription: ok\ntags:\n---\nbody\n", encoding="utf-8")
+    assert cmd_validate(argparse.Namespace(path=str(tmp_path / "valid"))) == 0
+
+    bad_dir = tmp_path / "invalid" / "broken-skill"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "SKILL.md").write_text("missing frontmatter", encoding="utf-8")
+    assert cmd_validate(argparse.Namespace(path=str(tmp_path / "invalid"))) == 1
+

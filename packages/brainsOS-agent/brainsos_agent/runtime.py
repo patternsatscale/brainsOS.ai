@@ -20,3 +20,11 @@ class AgentRuntime(ABC):
     ) -> OutboundEmail:
         """Processes an inbound email for an agent profile and returns a typed OutboundEmail."""
         pass
+
+    def _assemble_system_prompt_with_working_memory(
+        self, profile: AgentProfile, resolved_soul: str | None = None
+    ) -> str:
+        """Inject global directives, persona (SOUL.md), OKF memory rules, and email channel directives."""
+        from brainsos_agent.prompts import assemble_system_prompt
+
+        return assemble_system_prompt(profile, resolved_soul=resolved_soul, channel="email")

@@ -25,6 +25,8 @@ services:
       - ${BRAINSOS_CODE_SERVER_CONFIG:-${BRAINSOS_DATA_DIR:-../../data}/control_plane/vscode_config}:/home/coder/.config
       - ${BRAINSOS_CODE_SERVER_DATA:-${BRAINSOS_DATA_DIR:-../../data}/control_plane/vscode_data}:/home/coder/.local/share/code-server
       - ${BRAINSOS_DATA_DIR:-../../data}:/data
+      # Mask sensitive control-plane DBs, OpenBao seal files, and backup tarballs inside the IDE
+      # container by overlaying empty 1 MiB read-only tmpfs mounts on top of those subdirectories.
       - type: tmpfs
         target: /data/control_plane
         read_only: true

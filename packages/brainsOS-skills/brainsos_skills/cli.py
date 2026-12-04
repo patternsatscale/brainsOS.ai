@@ -14,9 +14,11 @@ from brainsos_skills.loader import (
 )
 from brainsos_skills.models import SkillSourceType
 from brainsos_skills.registry import SkillRegistry
+from brainsos_skills.validator import validate_skill_file
 
 
 def cmd_list(args: argparse.Namespace) -> int:
+    """List hierarchical skills (plus optional workspace skills) as a catalog table."""
     registry = SkillRegistry()
     repo_root = Path(args.repo) if args.repo else Path.cwd()
     data_dir = Path(args.data) if args.data else None
@@ -38,26 +40,40 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
+    """Validate every SKILL.md under --path and exit 1 if any fail validation."""
     target_dir = Path(args.path)
     if not target_dir.exists():
         print(f"❌ Error: Path does not exist: {target_dir}", file=sys.stderr)
         return 1
 
-    skills = discover_skills_in_dir(target_dir)
-    print(f"\n🔍 Validating skills in {target_dir} ({len(skills)} found)...\n")
+    # Validate each SKILL.md directly instead of calling discover_skills_in_dir(),
+    # which intentionally skips invalid files and would hide validation failures.
+    skill_files = sorted(target_dir.glob("**/SKILL.md"))
+    print(f"\n🔍 Validating skills in {target_dir} ({len(skill_files)} found)...\n")
 
-    if not skills:
+    if not skill_files:
         print("⚠️ No SKILL.md files found.")
         return 0
 
-    for skill in skills:
-        print(f"  ✅ {skill.name:<20} (v{skill.metadata.version}) — Valid")
+    has_errors = False
+    for skill_file in skill_files:
+        valid, msg, skill = validate_skill_file(skill_file)
+        if valid and skill is not None:
+            print(f"  ✅ {skill.name:<20} (v{skill.metadata.version}) — Valid")
+        else:
+            has_errors = True
+            print(f"  ❌ {skill_file}: {msg}", file=sys.stderr)
 
-    print(f"\n✨ All {len(skills)} skill(s) validated successfully.\n")
+    if has_errors:
+        print("\n❌ Skill validation failed.\n", file=sys.stderr)
+        return 1
+
+    print(f"\n✨ All {len(skill_files)} skill(s) validated successfully.\n")
     return 0
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
+    """Sync skills from --source (bypassing hierarchy) or hierarchical layers to --target."""
     target_dir = Path(args.target)
     registry = SkillRegistry()
 
@@ -80,6 +96,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
+    """CLI entrypoint supporting 'list', 'validate', and 'sync' subcommands."""
     parser = argparse.ArgumentParser(description="brainsOS Agent Skills Management CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 

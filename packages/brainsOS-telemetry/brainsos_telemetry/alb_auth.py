@@ -19,6 +19,9 @@ from urllib.parse import urlparse
 
 import jwt
 
+# Strict character/format allowlists for untrusted JWT header fields (`kid`, `signer`,
+# AWS region) so they can safely construct the AWS ELB public-key URL without SSRF
+# or path-traversal attacks, and sanitize downstream identity headers.
 KID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 AWS_REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+$")
 SIGNER_ARN_RE = re.compile(
@@ -59,6 +62,8 @@ def is_valid_https_issuer(url: str) -> bool:
     try:
         parsed = urlparse(clean)
         host = parsed.hostname
+        # `urlparse()` computes `port` lazily on access and raises ValueError for
+        # malformed ports (e.g. `https://example.com:99999` or `:abc`); read it eagerly.
         _ = parsed.port
     except ValueError:
         return False
@@ -93,6 +98,8 @@ def fetch_alb_public_key(
     if cached and cached[1] > now:
         return cached[0]
 
+    # Hostname and path segment are constrained by AWS_REGION_RE / KID_RE above so
+    # an attacker cannot inject `../`, `@host`, or query parameters into the request.
     url = f"https://public-keys.auth.elb.{region}.amazonaws.com/{kid}"
     req = urllib.request.Request(
         url,

@@ -3,23 +3,26 @@
 # brainsOS: Caddy Internal Root CA Trust Utility
 # Exports Caddy's local root CA certificate and installs it into host trust store
 # ==============================================================================
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-
-# Source utility functions if available
-if [ -f "${REPO_ROOT}/scripts/utils.sh" ]; then
-  # shellcheck source=../../scripts/utils.sh
-  source "${REPO_ROOT}/scripts/utils.sh"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
 else
-  log_info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
+  log_info()    { echo -e "\033[1;34m[INFO]\033[0m $*"; }
   log_success() { echo -e "\033[1;32m[SUCCESS]\033[0m $*"; }
-  log_warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-  log_error() { echo -e "\033[1;31m[ERROR]\033[0m $*"; }
+  log_warn()    { echo -e "\033[1;33m[WARN]\033[0m $*"; }
+  log_error()   { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 fi
 
-# Source .env if present
+cd "${REPO_ROOT}"
+
+# Source .env if present (set -a exports variables to child docker compose calls).
 if [ -f "${REPO_ROOT}/.env" ]; then
   set -a
   . "${REPO_ROOT}/.env"
@@ -27,14 +30,17 @@ if [ -f "${REPO_ROOT}/.env" ]; then
 fi
 
 INSTALL_STORE=1
+EXPLICIT_INSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --export|--export-only)
       INSTALL_STORE=0
+      EXPLICIT_INSTALL=0
       shift
       ;;
     --install)
       INSTALL_STORE=1
+      EXPLICIT_INSTALL=1
       shift
       ;;
     -h|--help)
@@ -125,7 +131,7 @@ if [ ${INSTALL_STORE} -eq 1 ]; then
       elif sudo -n true 2>/dev/null; then
         sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${TARGET_CERT_FILE}"
         log_success "Installed and trusted Caddy root CA in macOS System Keychain (via passwordless sudo)."
-      elif [[ "${1:-}" == "--install" ]] && [ -t 0 ]; then
+      elif [ "${EXPLICIT_INSTALL}" -eq 1 ] && [ -t 0 ]; then
         log_info "Attempting to install into macOS System Keychain (sudo password required)..."
         if sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${TARGET_CERT_FILE}"; then
           log_success "Successfully installed and trusted Caddy root CA in macOS System Keychain."

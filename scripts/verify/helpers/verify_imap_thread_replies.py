@@ -13,6 +13,7 @@ from typing import Any
 
 
 def decode_str(s: str | bytes | None) -> str:
+    """Decode an RFC 2047 MIME-encoded header value or raw bytes into UTF-8 text."""
     if not s:
         return ""
     if isinstance(s, bytes):
@@ -28,6 +29,7 @@ def decode_str(s: str | bytes | None) -> str:
 
 
 def get_body(msg: email.message.Message) -> str:
+    """Extract the stripped `text/plain` body from a single-part or MIME multipart message."""
     body = ""
     if msg.is_multipart():
         for part in msg.walk():
@@ -43,6 +45,80 @@ def get_body(msg: email.message.Message) -> str:
     return body.strip()
 
 
+def _fetch_matching_messages(
+    imap: imaplib.IMAP4,
+    subject_keyword: str | None,
+) -> list[dict[str, Any]]:
+    """Select INBOX, fetch all RFC822 messages, and filter by optional subject keyword."""
+    status, _ = imap.select("INBOX")
+    if status != "OK":
+        return []
+
+    status, msg_nums = imap.search(None, "ALL")
+    if status != "OK" or not msg_nums[0]:
+        return []
+
+    matched_messages: list[dict[str, Any]] = []
+    for num in msg_nums[0].split():
+        seq_str = num.decode() if isinstance(num, bytes) else str(num)
+        typ, data = imap.fetch(seq_str, "(RFC822)")
+        if typ != "OK" or not data or not isinstance(data[0], tuple):
+            continue
+
+        raw_bytes = data[0][1]
+        msg = email.message_from_bytes(raw_bytes)
+        subject = decode_str(msg.get("Subject"))
+        if subject_keyword and subject_keyword.lower() not in subject.lower():
+            continue
+
+        matched_messages.append({
+            "seq": seq_str,
+            "message_id": decode_str(msg.get("Message-ID")),
+            "subject": subject,
+            "in_reply_to": decode_str(msg.get("In-Reply-To")),
+            "references": decode_str(msg.get("References")),
+            "body": get_body(msg),
+            "date": decode_str(msg.get("Date")),
+        })
+    return matched_messages
+
+
+def _verify_reply_chain(
+    matched_messages: list[dict[str, Any]],
+    expected_count: int,
+    expected_thread_id: str | None,
+    expected_snippets: list[str],
+) -> bool:
+    """Verify RFC 5322 threading headers (`In-Reply-To`/`References`) and reply snippets.
+
+    Why: Mail clients (SOGo, Thunderbird, Apple Mail) reconstruct conversation
+    threads using RFC 5322 `In-Reply-To` (immediate parent Message-ID) and
+    `References` (ancestor chain). Checking both ensures replies stay threaded
+    under the original outbound message rather than fragmenting into new threads.
+    """
+    for i, m in enumerate(matched_messages[-expected_count:]):
+        print(f"  Reply #{i + 1}: Subject: '{m['subject']}' | In-Reply-To: '{m['in_reply_to']}'")
+        print(f"             References: '{m['references']}'")
+
+        if expected_thread_id:
+            clean_expected = expected_thread_id.strip()
+            if clean_expected not in m["in_reply_to"] and clean_expected not in m["references"]:
+                print(
+                    f"[ERROR] Thread ID '{clean_expected}' missing from In-Reply-To and References!"
+                )
+                return False
+
+    for idx, snippet in enumerate(expected_snippets):
+        if idx < len(matched_messages):
+            target_body = matched_messages[-(expected_count - idx)]["body"]
+            if snippet not in target_body:
+                print(
+                    f"[WARN] Snippet '{snippet}' not found in reply #{idx + 1} body: "
+                    f"{target_body[:100]}..."
+                )
+    return True
+
+
 def poll_and_verify(
     host: str,
     port: int,
@@ -55,87 +131,42 @@ def poll_and_verify(
     timeout: float = 25.0,
     poll_interval: float = 1.0,
 ) -> bool:
+    """Poll IMAP INBOX until `expected_count` matching replies arrive and pass thread checks."""
     start_time = time.time()
-    expected_snippets = expected_snippets or []
+    snippets = expected_snippets or []
 
-    print(f"[INFO] Polling IMAP {username}@{host}:{port} for {expected_count} replies (timeout={timeout}s)...")
+    print(
+        f"[INFO] Polling IMAP {username}@{host}:{port} for {expected_count} replies "
+        f"(timeout={timeout}s)..."
+    )
 
     while time.time() - start_time < timeout:
         try:
             with imaplib.IMAP4(host, port) as imap:
                 imap.login(username, password)
-                status, _ = imap.select("INBOX")
-                if status != "OK":
-                    time.sleep(poll_interval)
-                    continue
-
-                status, msg_nums = imap.search(None, "ALL")
-                if status != "OK" or not msg_nums[0]:
-                    time.sleep(poll_interval)
-                    continue
-
-                matched_messages: list[dict[str, Any]] = []
-                for num in msg_nums[0].split():
-                    seq_str = num.decode() if isinstance(num, bytes) else str(num)
-                    typ, data = imap.fetch(seq_str, "(RFC822)")
-                    if typ != "OK" or not data or not isinstance(data[0], tuple):
-                        continue
-
-                    raw_bytes = data[0][1]
-                    msg = email.message_from_bytes(raw_bytes)
-                    subject = decode_str(msg.get("Subject"))
-                    in_reply_to = decode_str(msg.get("In-Reply-To"))
-                    references = decode_str(msg.get("References"))
-                    body = get_body(msg)
-
-                    # Filter by subject keyword if provided
-                    if subject_keyword and subject_keyword.lower() not in subject.lower():
-                        continue
-
-                    matched_messages.append({
-                        "seq": seq_str,
-                        "message_id": decode_str(msg.get("Message-ID")),
-                        "subject": subject,
-                        "in_reply_to": in_reply_to,
-                        "references": references,
-                        "body": body,
-                        "date": decode_str(msg.get("Date")),
-                    })
-
+                matched_messages = _fetch_matching_messages(imap, subject_keyword)
                 if len(matched_messages) >= expected_count:
                     print(f"[SUCCESS] Found {len(matched_messages)} matching replies in INBOX.")
-
-                    # Verify thread headers and ordering
-                    for i, m in enumerate(matched_messages[-expected_count:]):
-                        print(f"  Reply #{i+1}: Subject: '{m['subject']}' | In-Reply-To: '{m['in_reply_to']}'")
-                        print(f"             References: '{m['references']}'")
-
-                        if expected_thread_id:
-                            clean_expected = expected_thread_id.strip()
-                            if clean_expected not in m["in_reply_to"] and clean_expected not in m["references"]:
-                                print(f"[ERROR] Thread ID '{clean_expected}' missing from In-Reply-To and References!")
-                                return False
-
-                    # Check sequential content snippets if specified
-                    if expected_snippets:
-                        for idx, snippet in enumerate(expected_snippets):
-                            if idx < len(matched_messages):
-                                target_body = matched_messages[-(expected_count - idx)]["body"]
-                                if snippet not in target_body:
-                                    print(f"[WARN] Snippet '{snippet}' not found in reply #{idx+1} body: {target_body[:100]}...")
-
-                    return True
-
-        except Exception as e:
-            print(f"[DEBUG] IMAP poll iteration error: {e}")
+                    return _verify_reply_chain(
+                        matched_messages,
+                        expected_count,
+                        expected_thread_id,
+                        snippets,
+                    )
+        except (imaplib.IMAP4.error, OSError, TimeoutError) as exc:
+            print(f"[DEBUG] IMAP poll iteration error: {exc}")
 
         time.sleep(poll_interval)
 
-    print(f"[ERROR] Timeout reached ({timeout}s) waiting for {expected_count} messages in {username}'s INBOX.")
+    print(
+        f"[ERROR] Timeout reached ({timeout}s) waiting for {expected_count} messages "
+        f"in {username}'s INBOX."
+    )
     return False
 
 
 def main() -> None:
+    """CLI entrypoint for IMAP thread-reply verification."""
     parser = argparse.ArgumentParser(description="Verify IMAP thread replies.")
     parser.add_argument("--host", default="127.0.0.1", help="IMAP host")
     parser.add_argument("--port", type=int, default=10143, help="IMAP port")

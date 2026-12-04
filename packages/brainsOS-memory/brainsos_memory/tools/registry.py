@@ -101,6 +101,8 @@ SYNTHESIZE_ACTIVE_RULES_SCHEMA: dict[str, Any] = {
 }
 
 
+# Tool dispatchers (e.g. Hermes plugin runners) may forward extra context such as
+# agent_id or task_id; **kwargs: Any keeps all handlers ABI-compatible.
 def handle_read_okf_note(args: dict[str, Any], engine: OKFEngine | None = None, **kwargs: Any) -> str:
     """Tool handler for reading an OKF note."""
     engine = engine or OKFEngine()

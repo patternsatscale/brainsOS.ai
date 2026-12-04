@@ -9,6 +9,9 @@ from brainsos_memory.vector.base import SearchResult, VectorStore
 class NullVectorStore(VectorStore):
     """Default no-op implementation when external vector DB is not configured."""
 
+    # Null-Object pattern: provides safe no-op stubs so OKFEngine runs zero-dependency
+    # in pure Markdown mode (Rule 1 keeps derived indices outside /memories).
+
     def upsert_note(self, note: OKFNote) -> None:
         pass
 

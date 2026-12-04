@@ -50,7 +50,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --app-dir)
-      APP_DIR="${2:-${APP_DIR}}"
+      APP_DIR="${2:?--app-dir requires a path}"
       shift 2
       ;;
     -h|--help)
@@ -317,6 +317,7 @@ UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARC
 log_info "Installing pinned Astral uv ${UV_VERSION} (${UV_ARCHIVE}) with SHA-256 verification..."
 UV_TMP="$(mktemp -d)"
 curl -fsSL "${UV_URL}" -o "${UV_TMP}/${UV_ARCHIVE}"
+# Verify the tarball against its pinned SHA-256 digest before extracting executable binaries.
 printf '%s  %s\n' "${UV_SHA256}" "${UV_TMP}/${UV_ARCHIVE}" | sha256sum -c -
 tar -xzf "${UV_TMP}/${UV_ARCHIVE}" -C "${UV_TMP}"
 UV_EXTRACTED_DIR="${UV_TMP}/${UV_ARCHIVE%.tar.gz}"
@@ -401,6 +402,7 @@ BRAINSOS_DOMAIN=localhost
 BRAINSOS_DATA_DIR=${APP_DIR}/data
 COMPOSE_FILE=${APP_DIR}/docker-compose.yml:${APP_DIR}/docker/compose/compose.appliance.yml
 EOF
+# Register an EXIT trap so even an aborted Packer step deletes the temporary .env before inspection.
 cleanup_provision_env() { rm -f "${PROVISION_ENV}"; }
 trap cleanup_provision_env EXIT
 
@@ -491,7 +493,8 @@ fi
 swapoff /swap-hibinit 2>/dev/null || true
 rm -f /swap-hibinit
 
-# Provision idempotent 4 GiB /swapfile with vm.swappiness=10 for 8 GiB c7g.xlarge spikes (#356)
+# Provision idempotent 4 GiB /swapfile with vm.swappiness=10 for 8 GiB c7g.xlarge spikes (#356):
+# swappiness=10 keeps active application pages in fast RAM and swaps only under real memory pressure.
 if [ ! -f /swapfile ]; then
   fallocate -l 4G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
   chmod 600 /swapfile
@@ -503,6 +506,7 @@ printf 'vm.swappiness=10\n' > /etc/sysctl.d/99-brainsos-swap.conf
 sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
 
 # Purge superseded AWS kernel packages so only the latest patched kernel remains in /var/lib/dpkg/status
+# (preventing AWS Inspector / OVAL scanners from flagging older uninstalled-yet-registered kernel packages).
 LATEST_IMAGE="$(dpkg-query -W -f='${Package}\t${Status}\n' 2>/dev/null | awk '$2=="install" && $3=="ok" && $4=="installed" && $1 ~ /^linux-image-[0-9]+.*-aws$/ {print $1}' | sort -V | tail -n 1)"
 if [ -n "${LATEST_IMAGE}" ]; then
   LATEST_KVER="${LATEST_IMAGE#linux-image-}"

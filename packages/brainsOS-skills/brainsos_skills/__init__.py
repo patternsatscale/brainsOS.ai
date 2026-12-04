@@ -1,5 +1,8 @@
 """
 brainsOS-skills: Autonomous Agent Skills & Planning Protocol Engine.
+
+Declarative SKILL.md discovery, validation, and hierarchical registry engine
+re-exporting public skill models, loaders, and validation helpers.
 """
 
 from brainsos_skills.loader import (

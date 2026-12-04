@@ -17,10 +17,11 @@ To create a timestamped, gzip-compressed archive of all data planes:
 - `--help`, `-h`: Show help documentation.
 
 ### Data Planes Archived:
-- `agent_memories/`: Open Knowledge Format (OKF) Markdown files.
+- `agents/`: Canonical per-tenant partitions (`<tenant_id>/{SOUL.md,memories/,workspace/,apps/,subagents/}`).
+- `agent_memories/`: Open Knowledge Format (OKF) Markdown files (legacy flat layout).
 - `souls/`: Centralized agent personas and dot-namespaced sub-agent prompts.
 - `settings/`: Multi-agent fleet manifests (`agents.yaml`, `runners.yaml`).
-- `agent_workspaces/`: Per-agent sandboxes, scratchpads, and local tools.
+- `agent_workspaces/`: Per-agent sandboxes, scratchpads, and local tools (legacy flat layout).
 - `agent_apps/`: Untrusted agent-authored application canvases (e.g. Cindy Pawford site).
 - `comms/`: Email maildirs, spool, and SOGo groupware state.
 - `control_plane/litellm_db`: LiteLLM PostgreSQL database with virtual keys and model aliases.

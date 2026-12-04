@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ExternalLink,
   Copy,
@@ -320,6 +320,52 @@ const ARCH_GUARDRAILS = [
   },
 ];
 
+/** Reusable two-column grid of tactile keycap cards for a subset of portal hotkeys. */
+interface HotkeyGridProps {
+  items: HotkeyItem[];
+  activePressed: string | null;
+  activeHighlightClass: string;
+}
+
+const HotkeyGrid: React.FC<HotkeyGridProps> = ({ items, activePressed, activeHighlightClass }) => (
+  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    {items.map((h, idx) => {
+      const keyString = h.keys.join('');
+      const isMatching = activePressed === keyString;
+
+      return (
+        <div
+          key={idx}
+          className={`p-3.5 rounded-xl bg-[#0E131F] border transition-all flex items-center justify-between ${
+            isMatching ? activeHighlightClass : 'border-white/10 hover:border-white/20'
+          }`}
+        >
+          <div>
+            <div className="font-headline font-bold text-xs text-white flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: h.color }} />
+              <span>{h.action}</span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono mt-0.5">{h.target}</div>
+          </div>
+
+          {/* 3D Tactile Keycaps */}
+          <div className="flex items-center gap-1 font-mono text-xs font-bold">
+            {h.keys.map((k, kIdx) => (
+              <kbd
+                key={kIdx}
+                className="px-2.5 py-1 rounded-lg bg-[#181f2e] border border-white/20 border-b-2 text-white shadow-md"
+                style={{ borderColor: isMatching ? h.color : undefined }}
+              >
+                {k}
+              </kbd>
+            ))}
+          </div>
+        </div>
+      );
+    })}
+  </div>
+);
+
 export const HelpView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'tools' | 'hotkeys' | 'architecture' | 'feedback'>('tools');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -329,6 +375,8 @@ export const HelpView: React.FC = () => {
   const [issueTitle, setIssueTitle] = useState<string>('');
   const [issueDetails, setIssueDetails] = useState<string>('');
   const [issueExpected, setIssueExpected] = useState<string>('');
+  const copiedTimerRef = useRef<number | null>(null);
+  const pressedKeyTimerRef = useRef<number | null>(null);
 
   const buildGitHubIssueUrl = () => {
     const repoBase = 'https://github.com/patternsatscale/brainsOS.ai/issues/new';
@@ -338,6 +386,7 @@ export const HelpView: React.FC = () => {
     const label = issueType === 'bug' ? 'type:bug' : 'type:feat';
     const template = issueType === 'bug' ? 'bug_report.md' : 'feature_request.md';
     const hostInfo = typeof window !== 'undefined' ? window.location.hostname : 'brainsos-appliance';
+    const releaseVersion = import.meta.env.VITE_BRAINSOS_VERSION || 'v0.5.3-arm64';
 
     const bodyLines =
       issueType === 'bug'
@@ -351,7 +400,7 @@ export const HelpView: React.FC = () => {
             '## 3. Environment & Subsystem Context',
             `- **Affected Subsystem**: ${issuePlane}`,
             `- **Appliance Host**: \`${hostInfo}\``,
-            `- **Release**: \`v0.1.5 (ARM64)\``,
+            `- **Release**: \`${releaseVersion}\``,
           ]
         : [
             '## 1. Problem Statement or Opportunity',
@@ -361,9 +410,10 @@ export const HelpView: React.FC = () => {
             issueExpected.trim() || '<!-- How should this work? -->',
             '',
             `- **Target Subsystem**: ${issuePlane}`,
-            `- **Appliance Version**: \`v0.1.5 (ARM64)\``,
+            `- **Appliance Version**: \`${releaseVersion}\``,
           ];
 
+    // URLSearchParams percent-encodes newlines and special characters so GitHub's new-issue form parses cleanly.
     const params = new URLSearchParams({
       template,
       labels: label,
@@ -392,8 +442,22 @@ export const HelpView: React.FC = () => {
     const url = getToolUrl(tool);
     navigator.clipboard.writeText(url);
     setCopiedId(tool.id);
-    setTimeout(() => setCopiedId(null), 1800);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedId(null);
+    }, 1800);
   };
+
+  // Clear pending UI-feedback timers on unmount so unmounted components never trigger stale state updates.
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      if (pressedKeyTimerRef.current !== null) window.clearTimeout(pressedKeyTimerRef.current);
+    };
+  }, []);
 
   // Interactive live key listener for fun feedback
   useEffect(() => {
@@ -408,7 +472,13 @@ export const HelpView: React.FC = () => {
       } else if (key === 'F11') {
         setActivePressed('F11');
       }
-      setTimeout(() => setActivePressed(null), 800);
+      if (pressedKeyTimerRef.current !== null) {
+        window.clearTimeout(pressedKeyTimerRef.current);
+      }
+      pressedKeyTimerRef.current = window.setTimeout(() => {
+        pressedKeyTimerRef.current = null;
+        setActivePressed(null);
+      }, 800);
     };
 
     window.addEventListener('keydown', handleKeyDown);
@@ -638,49 +708,11 @@ export const HelpView: React.FC = () => {
                 <span>Subsystem Direct Navigation (Alt+1 – Alt+9)</span>
               </h2>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {HOTKEYS.filter((h) => h.category === 'subsystem').map((h, idx) => {
-                  const keyString = h.keys.join('');
-                  const isMatching = activePressed === keyString;
-
-                  return (
-                    <div
-                      key={idx}
-                      className={`p-3.5 rounded-xl bg-[#0E131F] border transition-all flex items-center justify-between ${
-                        isMatching
-                          ? 'border-[#00f2fe] bg-[#00f2fe]/10 shadow-[0_0_15px_rgba(0,242,254,0.3)] scale-[1.02]'
-                          : 'border-white/10 hover:border-white/20'
-                      }`}
-                    >
-                      <div>
-                        <div className="font-headline font-bold text-xs text-white flex items-center gap-2">
-                          <span
-                            className="w-2 h-2 rounded-full"
-                            style={{ backgroundColor: h.color }}
-                          />
-                          <span>{h.action}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                          {h.target}
-                        </div>
-                      </div>
-
-                      {/* 3D Tactile Keycaps */}
-                      <div className="flex items-center gap-1 font-mono text-xs font-bold">
-                        {h.keys.map((k, kIdx) => (
-                          <kbd
-                            key={kIdx}
-                            className="px-2.5 py-1 rounded-lg bg-[#181f2e] border border-white/20 border-b-2 text-white shadow-md"
-                            style={{ borderColor: isMatching ? h.color : undefined }}
-                          >
-                            {k}
-                          </kbd>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <HotkeyGrid
+                items={HOTKEYS.filter((h) => h.category === 'subsystem')}
+                activePressed={activePressed}
+                activeHighlightClass="border-[#00f2fe] bg-[#00f2fe]/10 shadow-[0_0_15px_rgba(0,242,254,0.3)] scale-[1.02]"
+              />
             </div>
 
             {/* Section 2: HUD & Modal Controls */}
@@ -690,49 +722,11 @@ export const HelpView: React.FC = () => {
                 <span>HUD &amp; Modal Controls</span>
               </h2>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {HOTKEYS.filter((h) => h.category === 'hud').map((h, idx) => {
-                  const keyString = h.keys.join('');
-                  const isMatching = activePressed === keyString;
-
-                  return (
-                    <div
-                      key={idx}
-                      className={`p-3.5 rounded-xl bg-[#0E131F] border transition-all flex items-center justify-between ${
-                        isMatching
-                          ? 'border-[#ec4899] bg-[#ec4899]/10 shadow-[0_0_15px_rgba(236,72,153,0.3)] scale-[1.02]'
-                          : 'border-white/10 hover:border-white/20'
-                      }`}
-                    >
-                      <div>
-                        <div className="font-headline font-bold text-xs text-white flex items-center gap-2">
-                          <span
-                            className="w-2 h-2 rounded-full"
-                            style={{ backgroundColor: h.color }}
-                          />
-                          <span>{h.action}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                          {h.target}
-                        </div>
-                      </div>
-
-                      {/* 3D Tactile Keycaps */}
-                      <div className="flex items-center gap-1 font-mono text-xs font-bold">
-                        {h.keys.map((k, kIdx) => (
-                          <kbd
-                            key={kIdx}
-                            className="px-2.5 py-1 rounded-lg bg-[#181f2e] border border-white/20 border-b-2 text-white shadow-md"
-                            style={{ borderColor: isMatching ? h.color : undefined }}
-                          >
-                            {k}
-                          </kbd>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <HotkeyGrid
+                items={HOTKEYS.filter((h) => h.category === 'hud')}
+                activePressed={activePressed}
+                activeHighlightClass="border-[#ec4899] bg-[#ec4899]/10 shadow-[0_0_15px_rgba(236,72,153,0.3)] scale-[1.02]"
+              />
             </div>
           </div>
         )}

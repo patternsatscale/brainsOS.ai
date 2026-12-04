@@ -3,6 +3,8 @@
 # Default recipes accessible from anywhere inside the Operator IDE
 # ==============================================================================
 
+# .PHONY tells GNU Make that these targets are action names, not filesystem paths,
+# so `make status` always runs even if a file named `status` exists in the cwd.
 .PHONY: all help urls status models chat
 
 all: help
@@ -24,6 +26,7 @@ status:
 	@/usr/local/bin/brainsos-status
 
 models:
+	@# `$$` escapes `$` from Make so the shell (not Make) expands $OPENAI_API_KEY at runtime.
 	@python3 -c "import urllib.request, json, os; \
 	req = urllib.request.Request('http://litellm:4000/v1/models', headers={'Authorization': 'Bearer ' + os.environ.get('OPENAI_API_KEY', '')}); \
 	res = json.loads(urllib.request.urlopen(req).read().decode('utf-8')); \

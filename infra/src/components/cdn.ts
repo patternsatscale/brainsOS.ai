@@ -7,7 +7,8 @@ export function setupCloudFrontRedirect(
   redirectFunctionArn: any,
   subdomain: string
 ) {
-  // 1. ACM Public Certificate in us-east-1 for CloudFront
+  // 1. ACM Public Certificate in us-east-1 (CloudFront requires edge TLS certs in us-east-1)
+  // Validated automatically by writing a DNS CNAME challenge record into Route 53.
   const cert = new aws.acm.Certificate("BrainsOSRedirectCert", {
     domainName: fullDomain,
     validationMethod: "DNS",
@@ -26,7 +27,7 @@ export function setupCloudFrontRedirect(
     validationRecordFqdns: [certValidationRecord.fqdn],
   });
 
-  // 2. CloudFront Origin Access Control
+  // 2. CloudFront Origin Access Control (signs any fallback origin requests with AWS SigV4)
   const oac = new aws.cloudfront.OriginAccessControl("BrainsOSDummyOAC", {
     name: `brainsos-oac-${subdomain}`,
     originAccessControlOriginType: "s3",
@@ -34,7 +35,7 @@ export function setupCloudFrontRedirect(
     signingProtocol: "sigv4",
   });
 
-  // 3. CloudFront Distribution
+  // 3. CloudFront Distribution (executes the `viewer-request` Function at edge PoPs and enforces TLS 1.2+)
   const distribution = new aws.cloudfront.Distribution("BrainsOSRedirectDistribution", {
     enabled: true,
     aliases: [fullDomain],
@@ -73,7 +74,7 @@ export function setupCloudFrontRedirect(
     },
   });
 
-  // 4. Route 53 Alias Record pointing to CloudFront
+  // 4. Route 53 Alias A Record mapping the public subdomain to the CloudFront distribution
   new aws.route53.Record("BrainsOSRedirectAliasRecord", {
     zoneId,
     name: fullDomain,

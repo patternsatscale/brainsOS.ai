@@ -186,9 +186,8 @@ graph TD
 
     subgraph "L6: Autonomous Agent Execution Plane (Ephemeral Sandboxes & Warm Runners)"
         RUNNER["Ephemeral Per-Tenant Sandboxes (brainsos-sandbox-net)<br/>(docker run --rm, 10001:10001, --read-only)"]:::l6
-        CINDY["Cindy Pawford<br/>(site/ & pipeline/ :9122)"]:::l6
-        TERRA["Terra Stella Operations<br/>(:8642 / :9119)"]:::l6
-        MARVIN["Marvin Sports Analytics<br/>(:8643 / :9120)"]:::l6
+        WARM["Shared Warm Runners (brainsos-internal-net)<br/>(runner-hermes :8642/:9119, runner-openai :8002, runner-claude :8001)"]:::l6
+        PROFILES["Declarative Tenant Profiles (config/default_settings/agents.yaml)<br/>(terrastella • marvin • bawtford • ping • claude • gpt)"]:::l6
     end
 
     subgraph "L5: Memory Plane & Tool Sandboxing"
@@ -320,7 +319,7 @@ The complete, canonical 25-control catalog and regulatory crosswalks (EU AI Act,
 | **[`SAF-03`](docs/cohumain/CONTROLS.md#saf-03-content-safety--misuse-prevention)** | 🛡️ Safety | [Content Safety & Misuse Prevention](docs/cohumain/CONTROLS.md#saf-03-content-safety--misuse-prevention) | ⚪ Seeking PRs | *Seeking PRs (`cohumain:tier1`): inline input/output safety guardrails in `config/litellm/` (or Bedrock Guardrails) and pre-deployment jailbreak test suite.* |
 | **[`ALN-01`](docs/cohumain/CONTROLS.md#aln-01-autonomy-boundary-control)** | 🎯 Alignment | [Autonomy Boundary Control](docs/cohumain/CONTROLS.md#aln-01-autonomy-boundary-control) | 🟢 Operational | Declarative agent action space (`config/default_settings/agents.yaml`), scoped FastMCP tools (`packages/brainsOS-mcp`), and serialized runs (`max_concurrent_runs: 1`). |
 | **[`ALN-02`](docs/cohumain/CONTROLS.md#aln-02-human-oversight--intervention)** | 🎯 Alignment | [Human Oversight & Intervention](docs/cohumain/CONTROLS.md#aln-02-human-oversight--intervention) | 🟡 In Progress | Asynchronous email-first human review (`Postfix`/`SOGo`), Operator IDE (`code-server`), and Gitea PR workflow. *Seeking PRs: high-impact tool approval gates.* |
-| **[`SEC-02`](docs/cohumain/CONTROLS.md#sec-02-agent-identity--least-privilege-authorization)** | 🔒 Security | [Agent Identity & Least-Privilege Authorization](docs/cohumain/CONTROLS.md#sec-02-agent-identity--least-privilege-authorization) | 🟢 Operational | Per-tenant virtual keys, unprivileged sandboxes (`PUID=1000`, `cap_drop: [ALL]`), `BRAINSOS-IMDS` kernel guard (`imds-guard.sh`), and IP-pinned in-transit token injection (`verify-egress-token-injection.sh`). |
+| **[`SEC-02`](docs/cohumain/CONTROLS.md#sec-02-agent-identity--least-privilege-authorization)** | 🔒 Security | [Agent Identity & Least-Privilege Authorization](docs/cohumain/CONTROLS.md#sec-02-agent-identity--least-privilege-authorization) | 🟢 Operational | Per-tenant virtual keys, unprivileged sandboxes (`10001:10001`, `cap_drop: [ALL]`), `BRAINSOS-IMDS` kernel guard (`imds-guard.sh`), and IP-pinned in-transit token injection (`verify-egress-token-injection.sh`). |
 | **[`SEC-03`](docs/cohumain/CONTROLS.md#sec-03-prompt-injection--adversarial-input-defense)** | 🔒 Security | [Prompt Injection & Adversarial Input Defense](docs/cohumain/CONTROLS.md#sec-03-prompt-injection--adversarial-input-defense) | 🟡 In Progress | Egress proxy boundary filtering (`:8082`) and sub-agent code/output sanitization. *Seeking PRs: inbound email & context prompt-injection classifiers.* |
 | **[`SEC-04`](docs/cohumain/CONTROLS.md#sec-04-observability-anomaly-detection--incident-response)** | 🔒 Security | [Observability, Anomaly Detection & Incident Response](docs/cohumain/CONTROLS.md#sec-04-observability-anomaly-detection--incident-response) | 🟡 In Progress | Per-call Langfuse v4 OTel spans and `mitmweb` egress flow inspection (`:8081`). *Seeking PRs: automated behavioral anomaly rules and IR drill scripts.* |
 
@@ -470,7 +469,7 @@ sudo ./scripts/setup/setup-network.sh --skip-ip -y
 ```
 *Or manually append to `/etc/hosts`:*
 ```text
-127.0.0.1 brainsos.local terrastella.brainsos.local api.terrastella.brainsos.local marvin.brainsos.local api.marvin.brainsos.local cindypawford.brainsos.local api.cindypawford.brainsos.local proxy.brainsos.local memory.brainsos.local langfuse.brainsos.local editor.brainsos.local code.brainsos.local
+127.0.0.1 brainsos.local api.brainsos.local hermes.brainsos.local api.hermes.brainsos.local proxy.brainsos.local memory.brainsos.local github-proxy.brainsos.local efw.brainsos.local firewall.brainsos.local langfuse.brainsos.local
 ```
 
 #### 7. Run Verification Test Harnesses & Quality Gates
@@ -522,7 +521,7 @@ Once running, all appliance services are unified behind single-origin HTTPS (`:4
 | **LiteLLM Lens Telemetry** | [https://local.brainsos.ai/proxy/ui/?page=lens](https://local.brainsos.ai/proxy/ui/?page=lens) | `4318` | Authentik SSO + Scoped Trace Key | Native embedded agent/tool trace inspector, gateway spend matching & evaluations |
 | **Tool Egress Proxy Console** | [https://local.brainsos.ai/efw/](https://local.brainsos.ai/efw/) | `8081` | `Authentik Admins` | Mitmweb real-time egress flow inspection & `[INJECTED_OPENBAO_SECRET]` masking |
 | **OpenBao Secrets Vault** | [https://local.brainsos.ai/ui/vault/](https://local.brainsos.ai/ui/vault/) | `8200` *(internal TLS)* | `Authentik Admins` + OIDC (`openbao-admin`) | Segregated encrypted Raft KV v2 secret browser (seal at `/etc/brainsos/openbao-seal.json`) |
-| **Langfuse Observability** | [https://langfuse.local.brainsos.ai/](https://langfuse.local.brainsos.ai/) | `3001` | Authentik SSO | Distributed OpenTelemetry thread tracing & prompt token breakdown (`LANGFUSE_ENABLED`) |
+| **Langfuse Observability** | [https://langfuse.local.brainsos.ai/](https://langfuse.local.brainsos.ai/) | `3000` *(host `3001`)* | Authentik SSO | Distributed OpenTelemetry thread tracing & prompt token breakdown (`LANGFUSE_ENABLED`) |
 | **Hermes Dashboard** | [https://local.brainsos.ai/runner/](https://local.brainsos.ai/runner/) | `9119` *(internal)* | `Authentik Admins` (`X-Hermes-Proxy-Token` + `X-Runner-Token`) | Hermes dashboard behind Caddy forward-auth (`runner-hermes` detached from `brainsos-ingress-net`) |
 | **Agent Mail Webhook & Queue** | `http://127.0.0.1:8000` | `8000` *(mail-net)* | *Internal Gateway* (`MAIL_WEBHOOK_SECRET`) | Non-blocking email webhook ingestion & queue worker (`brainsos_agent.worker`) |
 
@@ -541,7 +540,7 @@ make deploy-infra   # Deploy platform cloud infrastructure via SST Ion (Route 53
 make env            # Generate .env with secure passwords, configure URLs, and rebuild
 make reload_env     # Reload .env, synchronize passwords across DBs/containers, and show URLs
 make urls           # Display all service URLs & credentials, and synchronize /etc/hosts
-make up             # Synchronize fleet manifest and start Docker fleet
+make up             # Build runner-base / portal bundle (if missing) and start appliance stack
 make down           # Gracefully stop all Docker services
 make test           # Run pytest suite across all packages
 make lint           # Run ruff check and mypy across all packages
@@ -570,7 +569,7 @@ make build-ami ARGS="--promote ami-..."     # After rehearsal: Block Public Acce
 ./scripts/control/start-control-plane.sh status
 docker compose ps
 docker compose logs -f caddy
-docker compose logs -f hermes-runner
+docker compose logs -f runner-hermes
 
 # Email -> run -> reply pipeline (#295)
 ./scripts/setup/apply-hermes-guards.sh          # Enforce Hermes max_concurrent_runs: 1 + session plugin; recreate runner
@@ -610,31 +609,38 @@ brainsOS/
 ├── .github/
 │   ├── ISSUE_TEMPLATE/       # Structured issue templates (including cohumain_control.md)
 │   └── workflows/            # CI/CD verification and security boundary gates
-├── config/  
-│   ├── default_settings/     # Declarative fleet and runner manifests (agents.yaml)
+├── config/
+│   ├── authentik/            # Authentik SSO blueprints and custom themes
+│   ├── caddy/                # Single-origin TLS reverse proxy (Caddyfile, Caddyfile.appliance, tls_policy.caddy)
+│   ├── clickhouse/           # ClickHouse Keeper (KeeperMap) and low-memory XML limits for Lens & Langfuse
+│   ├── default_agents/       # Baseline agent-centric templates (SOUL.md, subagents/, memories/, workspace/, apps/)
+│   ├── default_emails/       # Seed welcome & onboarding email templates
 │   ├── default_runners/      # Runner templates (hermes, claude-sdk, openai-sdk)
-│   ├── default_souls/        # Centralized baseline agent personas (bawtford, marvin, terrastella, ping)
-│   ├── templates/            # Seed templates for private data repos (data-repo.gitignore)
-│   ├── sample_agent_app/     # Sample agent web application templates (cindypawford)
-│   ├── caddy/                # Ingress reverse proxy configuration
-│   ├── clickhouse/           # Embedded ClickHouse Keeper (KeeperMap) config for LiteLLM Lens
-│   ├── editor/               # Operator IDE workspace and Continue configs
+│   ├── default_settings/     # Declarative fleet and runner manifests (agents.yaml, runners.yaml, prompts/)
+│   ├── default_skills/       # Baseline agent skills synchronized to .agents/skills and brainsOS-skills
+│   ├── editor/               # Operator IDE workspace settings and system-terminal VS Code extension
+│   ├── egress/               # In-transit credential injection proxy rules (OpenBaoEgressAddon, SSRF checks)
 │   ├── litellm/              # Rate-limiting, model aliases, Bedrock & DB settings
-│   └── egress/               # In-transit credential injection proxy rules
+│   ├── openbao/              # Internal-TLS OpenBao Raft configuration
+│   ├── sandbox-gateway/      # Zero-secret read-only L7 Caddy inference & OTLP allowlist gateway
+│   └── templates/            # Seed templates for private data repos (data-repo.gitignore) & backups
 ├── packages/
-│   ├── brainsOS-agent/       # Standalone AgentRuntime SPI & dynamic profile registry
+│   ├── brainsOS-agent/       # Standalone AgentRuntime SPI, OTLP tracing helpers & dynamic profile registry
 │   ├── brainsOS-appliance/   # Turnkey AWS Graviton AMI builder (Packer/SSM), host hardening & IMDS guard
-│   ├── brainsOS-runner/      # Stateless runner adapter framework & agent registry
-│   ├── brainsOS-memory/      # Standalone OKF memory engine & VectorStore SPI
-│   ├── brainsOS-mail/        # Standalone RFC-compliant asynchronous email client
+│   ├── brainsOS-mail/        # Standalone RFC-compliant asynchronous email & CalDAV client
 │   ├── brainsOS-mcp/         # Dynamic FastMCP server exposing tools across packages
+│   ├── brainsOS-memory/      # Standalone OKF memory engine & VectorStore SPI
+│   ├── brainsOS-portal/      # Thin-Spine React 18 / TypeScript / Vite SPA & modular Control Center (src/components/system/)
 │   ├── brainsOS-queue/       # Modular asynchronous FIFO work queue manager
+│   ├── brainsOS-runner/      # Stateless runner adapter framework & ephemeral per-tenant Docker sandbox client
 │   ├── brainsOS-skills/      # Hierarchical agent skills loader, validator & CLI
-│   └── brainsOS-telemetry/   # Decoupled Observer/Observable bus, System API & SyntheticEnergyObserver
-├── docker/                   # Dockerfiles and modular Compose topologies
+│   ├── brainsOS-telemetry/   # Observer/Observable bus, modular System API (system_api/) & SyntheticEnergyObserver
+│   └── brainsOS-terminal/    # Operator CLI (`brainsos`) for status, chat, URLs, and Make lifecycle dispatch
+├── docker/                   # Service Dockerfiles (caddy, editor, egress, hermes, langfuse, lens, litellm, mail, runners, sogo)
 │   ├── lens/                 # Multi-stage rootless ARM64 build for BerriAI/lens (:4318)
 │   └── compose/              # Modular Compose v2 files by plane (ingress, agents, control, apps, telemetry, appliance)
-├── docs/  
+├── infra/                    # SST Ion cloud infrastructure (Route 53, SES, SQS, Sanitizer Lambda, CDN redirects)
+├── docs/
 │   ├── brainsos-reference-architecture.html        # Interactive 5-tab "Enterprise Agent in a Box" keynote & audit blueprint
 │   ├── brainsos-network-architecture-diagram.html  # Orthogonal L2/L3 network switch-fabric & NIC attachment schematics
 │   ├── cohumain/             # COHUMAIN ACSG 25-control catalog & conformance roadmap
@@ -643,9 +649,10 @@ brainsOS/
 │   └── reference-architecture-tenets.md  # Core security tenets (TN-1 to TN-9)
 ├── data/                     # Partitioned host volumes / private fleet repo (via BRAINSOS_DATA_DIR)
 └── scripts/                  # Structured operational scripts
+    ├── lib/                  # Shared Bash helper library (common.sh, sourced with inline standalone fallbacks)
     ├── setup/                # Host, container, memory, network, and IMDS guard provisioning
-    ├── control/              # Runtime lifecycle, AMI builds, updates, fleet sync, and kill-switch
-    ├── verify/               # Automated test harnesses and verification suites
+    ├── control/              # Lifecycle (bootstrap-env, generate-env, show-urls, reload-env, backup, update)
+    ├── verify/               # Automated verification suites & shared helpers (helpers/ami_common.sh, compose_env.sh, browser_e2e.py)
     └── apps/                 # Application-specific operations tooling
 ```
 

@@ -19,7 +19,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: pytest suites copy env-upsert.sh alone into tmp_path without scripts/lib/.
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 
 ENV_FILE="${REPO_ROOT}/.env"
 SECTION="Overrides (written by scripts/control/env-upsert.sh)"
@@ -50,13 +58,17 @@ if [ ! -f "${ENV_FILE}" ]; then
   exit 1
 fi
 
+# Restrict umask to 077 before creating the temporary pairs file so secrets passed
+# on the CLI never briefly exist with group/world read bits.
 PAIRS_TMP="$(umask 077 && mktemp)"
 trap 'rm -f "${PAIRS_TMP}"' EXIT
 if [ "${#PAIRS[@]}" -gt 0 ]; then
   printf '%s\0' "${PAIRS[@]}" > "${PAIRS_TMP}"
 fi
 
+# Use single-quoted 'PYEOF' so Bash never expands $variables inside the Python body.
 python3 - "${ENV_FILE}" "${PAIRS_TMP}" "${SECTION}" "${FROM_FILE}" "${UNSET_KEYS[@]+"${UNSET_KEYS[@]}"}" <<'PYEOF'
+import fcntl
 import os
 import re
 import sys
@@ -80,6 +92,7 @@ def render(k: str, val: str) -> str:
         sys.exit(f"[ERROR] Value for {k} contains a single quote; refusing to write an unsafe .env line")
     if SAFE_VALUE_RE.fullmatch(val):
         return f"{k}={val}"
+    # Single-quoting neutralizes shell command substitution ($(...), `...`) when .env is sourced.
     return f"{k}='{val}'"
 
 overrides = {}
@@ -115,36 +128,57 @@ for raw in pairs_blob.split("\0"):
         continue
     parse_entry(raw)
 
+# Resolve symlinks (e.g., /opt/brainsos/.env -> /mnt/data/.env) so os.replace updates
+# the underlying target file instead of overwriting the symlink with a regular file.
 real_env_path = os.path.realpath(env_path)
-lines, seen = [], set()
-with open(real_env_path, encoding="utf-8") as fh:
-    for raw in fh:
-        line = raw.rstrip("\n")
-        is_comment = line.startswith("#")
-        body = line[1:].lstrip() if is_comment else line
-        key = body.split("=", 1)[0].strip() if "=" in body else None
-        if key and key_re.fullmatch(key):
-            if not is_comment and key in unset_keys:
-                continue
-            if key in overrides:
-                if key not in seen:
-                    lines.append(render(key, overrides[key]))
-                    seen.add(key)
-                    continue
-                if not is_comment:
-                    continue
-        lines.append(line)
-
-missing = [k for k in overrides if k not in seen]
-if missing:
-    lines += ["", "# " + "=" * 78, f"# {section}", "# " + "=" * 78]
-    lines += [render(k, overrides[k]) for k in missing]
-
 directory = os.path.dirname(real_env_path)
 os.makedirs(directory, exist_ok=True)
-fd, tmp_path = tempfile.mkstemp(prefix=".env.upsert.", dir=directory)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    fh.write("\n".join(lines) + "\n")
-os.chmod(tmp_path, 0o600)
-os.replace(tmp_path, real_env_path)
+lock_path = f"{real_env_path}.lock"
+
+# Acquire an exclusive advisory lock (LOCK_EX) around read-modify-replace so
+# concurrent calls (e.g., firstboot + setup scripts) never lose each other's updates.
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    os.chmod(lock_path, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+    lines, seen = [], set()
+    with open(real_env_path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            is_comment = line.startswith("#")
+            body = line[1:].lstrip() if is_comment else line
+            key = body.split("=", 1)[0].strip() if "=" in body else None
+            if key and key_re.fullmatch(key):
+                if not is_comment and key in unset_keys:
+                    continue
+                if key in overrides:
+                    if key not in seen:
+                        lines.append(render(key, overrides[key]))
+                        seen.add(key)
+                        continue
+                    if not is_comment:
+                        continue
+            lines.append(line)
+
+    missing = [k for k in overrides if k not in seen]
+    if missing:
+        lines += ["", "# " + "=" * 78, f"# {section}", "# " + "=" * 78]
+        lines += [render(k, overrides[k]) for k in missing]
+
+    # Create the temp file in the SAME directory as real_env_path so os.replace()
+    # performs an atomic POSIX rename on the same filesystem without partial reads.
+    fd, tmp_path = tempfile.mkstemp(prefix=".env.upsert.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, real_env_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
 PYEOF

@@ -15,31 +15,23 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 fi
 
 cd "${REPO_ROOT}"
@@ -58,7 +50,7 @@ elif [ -f .env.example ]; then
 fi
 
 PROXY_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-(agent-|net-)?(tool-)?egress-proxy$' | head -n 1 || echo 'brainsos-agent-egress-proxy')"
-AGENT_CONTAINER="brainsos-agent-terrastella"
+AGENT_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-agent-(runner-hermes|terrastella)$' | head -n 1 || echo 'brainsos-agent-runner-hermes')"
 CADDY_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-(ingress-|net-)?caddy$' | head -n 1 || echo 'brainsos-ingress-caddy')"
 WEB_PORT="${TOOL_EGRESS_WEB_PORT:-8081}"
 WEB_PASSWORD="${TOOL_EGRESS_WEB_PASSWORD:-${BRAINSOS_ADMIN_PASSWORD:?TOOL_EGRESS_WEB_PASSWORD or BRAINSOS_ADMIN_PASSWORD must be set}}"
@@ -73,7 +65,7 @@ log_info "================================================================="
 # ------------------------------------------------------------------------------
 log_info "Step 1: Validating fleet manifest & compose topology..."
 
-if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -f "${REPO_ROOT}/config/agents.yaml" ]; then
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -f "${REPO_ROOT}/data/settings/agents.yaml" ]; then
   log_error "Fleet agents manifest is missing."
   exit 1
 fi
@@ -207,17 +199,17 @@ log_success "Outbound tool flows successfully captured and auditable in mitmweb 
 # ------------------------------------------------------------------------------
 log_info "Step 7: Verifying internal plane isolation (NO_PROXY bypass)..."
 
-# 1. LiteLLM control plane liveliness bypass
-LIVELINESS=$(docker exec "${AGENT_CONTAINER}" curl -s http://host.docker.internal:4000/health/liveliness || echo "FAIL")
-if [ "${LIVELINESS}" != "\"I'm alive!\"" ]; then
-  log_error "LiteLLM control plane bypass check failed (Got: ${LIVELINESS})."
+# Probe L7 sandbox-gateway allowlist endpoint (`/v1/models`) which bypasses HTTP(S)_PROXY
+GATEWAY_CODE=$(docker exec "${AGENT_CONTAINER}" curl -s -o /dev/null -w "%{http_code}" http://litellm:4000/v1/models || echo "000")
+if ! printf '%s\n' "${GATEWAY_CODE}" | grep -qE '^(200|401)$'; then
+  log_error "LiteLLM L7 sandbox-gateway bypass check failed (HTTP ${GATEWAY_CODE})."
   exit 1
 fi
-log_success "LiteLLM control plane directly reachable via internal bypass (HTTP 200)."
+log_success "LiteLLM gateway directly reachable via internal NO_PROXY bypass (HTTP ${GATEWAY_CODE})."
 
-# Assert LiteLLM traffic is NEVER captured in proxy flows
-if echo "${FLOWS_JSON}" | grep -qi "host.docker.internal"; then
-  log_error "SECURITY VIOLATION: host.docker.internal was intercepted by tool egress proxy."
+# Assert internal gateway traffic is NEVER captured in proxy flows
+if printf '%s\n' "${FLOWS_JSON}" | grep -qiE "(host\.docker\.internal|litellm:4000)"; then
+  log_error "SECURITY VIOLATION: Internal gateway traffic was intercepted by tool egress proxy."
   exit 1
 fi
 log_success "Verified zero LiteLLM inference traffic intercepted by tool egress proxy (Rule 2)."

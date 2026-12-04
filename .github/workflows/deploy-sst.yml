@@ -21,10 +21,12 @@ on:
     types:
       - cindypawford-online-deploy
 
+# Serialize SST deployments (never cancel in-flight runs) so concurrent runs cannot corrupt Pulumi state.
 concurrency:
   group: cindy-sst-infrastructure-deploy
   cancel-in-progress: false
 
+# `id-token: write` lets GitHub mint a short-lived signed OIDC JWT for keyless AWS STS auth.
 permissions:
   contents: read
   id-token: write
@@ -45,6 +47,8 @@ jobs:
           repository: patternsatscale/CindyPawford-Online
           path: agent_apps/cindypawford/site
 
+      # Audit external site assets before running Python build scripts so symbolic links
+      # cannot point outside the workspace and exfiltrate runner files during staging/upload.
       - name: Reject Symlinks in External Static Assets
         run: |
           echo "Auditing agent_apps/cindypawford/site for symlinks..."
@@ -62,6 +66,7 @@ jobs:
           cache: npm
           cache-dependency-path: agent_apps/cindypawford/pipeline/package-lock.json
 
+      # Exchange GitHub's OIDC JWT via AWS STS for temporary credentials (avoids storing long-lived IAM keys).
       - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:

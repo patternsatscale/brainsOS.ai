@@ -130,10 +130,10 @@ FAILED packages/brainsOS-appliance/tests/e2e/test_e2e_v053_tier3.py::test_t3_06_
 ## 4. Follow-Up / Backlog Items
 
 1. **Pre-existing `#419` `AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING` Test Mismatch**: `test_e2e_v053_tier1.py::test_f6_05_compose_telemetry_disables_langfuse_account_linking` and `test_e2e_v053_tier3.py::test_t3_06_f6_f7_cognito_linking_and_self_hosted_authentik_theme` assert `AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING=false`, whereas `#419` (`4ca399d` / `6d39a60`) restored `true` in `docker/compose/compose.telemetry.yml:44` to fix Langfuse SSO login. Reconcile either the test assertions or the SSO policy in a dedicated ticket.
-2. **Pre-existing `mypy` Error in `brainsos_telemetry/system.py:2578`**: `Incompatible types in assignment (expression has type "StreamingResponse", variable has type "JSONResponse")` introduced in `12c72af` (`#397` / `#409`). Untouched in RC6; track separately.
+2. **Pre-existing `mypy` Error in `brainsos_telemetry/system.py:2578` *(Resolved in `0.5.3-rc7` prep)***: `Incompatible types in assignment (expression has type "StreamingResponse", variable has type "JSONResponse")` introduced in `12c72af` (`#397` / `#409`). Untouched in RC6; resolved in `0.5.3-rc7` prep via `brainsos_telemetry/system_api/` modularization (`.venv/bin/mypy packages/` passes cleanly across 181 files).
 3. **EC2 AWS Bedrock IAM Access**: Live completion probes on `i-0ad11b68e1d99ddfd` passed through `sandbox-gateway` into `litellm`, where the AWS account/instance role received Bedrock `AccessDeniedException` / legacy model access errors (`403`/`404`/`500`) from Bedrock upstream—unrelated to `sandbox-gateway`. Ensure target demo/workshop AWS accounts have Bedrock model access enabled for configured inference models.
-4. **Cosmetic `BRAINSOS_VERSION` Fallback**: `packages/brainsOS-portal/src/components/SubsystemsDrawer.tsx:152` and `scripts/setup/setup-portal.sh:103,105` default `VITE_BRAINSOS_VERSION` to `'v0.5.2-arm64'` when `BRAINSOS_VERSION` is unset in `provision.sh`/`.env.example`.
-5. **`verify-editor.sh` Host Port Check on Appliance**: `scripts/verify/verify-editor.sh:97` probes host port `:8443`, which `docker/compose/compose.appliance.yml` intentionally unbinds (`ports: !reset []`) for Single-Origin Port 443.
+4. **Cosmetic `BRAINSOS_VERSION` Fallback**: `packages/brainsOS-portal/src/components/SubsystemsDrawer.tsx:169` and `scripts/setup/setup-portal.sh:106,108` default `VITE_BRAINSOS_VERSION` to `'v0.5.2-arm64'` when `BRAINSOS_VERSION` is unset in `provision.sh`/`.env.example`.
+5. **`verify-editor.sh` Host Port Check on Appliance *(Resolved in `0.5.3-rc7` prep)***: `scripts/verify/verify-editor.sh` previously probed host port `:8443`, which `docker/compose/compose.appliance.yml` intentionally unbinds (`ports: !reset []`) for Single-Origin Port 443; `scripts/verify/verify-editor.sh:81–93` now checks `HOST_PORT_MAPPED` via `docker port` and skips `:8443` cleanly in Caddy-only ingress mode.
 6. **Remote Gitleaks Gate**: `gitleaks` CLI is not installed locally; `.github/workflows/pre-commit.yml` and `.github/workflows/ci.yml` will run `gitleaks-action` automatically upon push/PR after human review approval.
 
 ---
@@ -157,3 +157,217 @@ Because `packages/brainsOS-portal/src/components/ViewportFrame.tsx` and OpenBao 
 2. Confirm no `filter: invert(...)` distortion: OpenBao logo keeps natural colors and `secret/tools` displays legible `#CBD5E1` key labels with masked `***********` values and crisp `#CBD5E1` row SVG icons (`Copy`, `Download`, `Show/Hide`).
 3. Confirm Portal iframe vs standalone parity (identical dark theme inside `ViewportFrame` and in standalone tabs, while preserving OIDC top-window breakout on session expiry).
 4. Test `390x844` mobile viewport emulation to confirm dark-theme consistency and legible key/value rows without white modal/drawer overlays.
+
+---
+
+## Addendum: RC6 Cold-Boot & Soak Findings (`i-0ca0b1c41937d7bfb`, `i-0ad11b68e1d99ddfd` → `0.5.3-rc7` Prep)
+
+Fresh cold-boot and 14-hour soak testing against the RC6 AMI (`ami-09a99a98cf6aa9d29`) exposed five defects (**C1–C5**) that the previously hot-patched RC5 instance could not surface. **C1–C3** were first hot-deployed and live-verified on `i-0ca0b1c41937d7bfb` / `i-0ad11b68e1d99ddfd`; **C4–C5** were subsequently resolved on branch `0.5.3` and bundled with **C1–C3** plus Tier 1 regression tests for `0.5.3-rc7`.
+
+### C1. OpenBao never provisioned on a fresh boot (critical)
+- **Symptom**: Vault UI OIDC sign-in returned `403` (`POST /v1/auth/oidc/oidc/auth_url`); OpenBao had
+  no `secret/` KV, no AppRole, and no OIDC mount; `/etc/brainsos/` held only `openbao-seal.json`;
+  `openbao_approle/` was empty, so egress credential injection could not authenticate either.
+- **Root cause**: `setup-portal.sh` calls `setup-secrets.sh --sync-oidc` during the First-Boot Wizard.
+  On a never-initialized vault, that path still ran `bao operator init`, used the root token only for a
+  (failing) OIDC sync, and `exit 0` — discarding the root token before policies, mounts, AppRole and
+  least-privilege tokens existed. Every later run saw an initialized vault with no tokens and did nothing.
+- **Fix** ([setup-secrets.sh](../scripts/setup/setup-secrets.sh)):
+  - `--sync-oidc` now refuses to initialize (`lines 266–272`: warns, exits `0`); only the full run initializes.
+  - Self-heal (`lines 303–328`): an initialized vault with no root token and no least-privilege token files (`WRITER_TOKEN_FILE`, `OIDC_SYNC_TOKEN_FILE`) regenerates a
+    one-time root token via the documented `bao operator generate-root` OTP flow using the externalized
+    unseal key, provisions everything, then revokes it (`lines 478–485`).
+  - `secret/tools` is only seeded when absent (`lines 467–474`: `bao kv get -format=json secret/tools` check ensures re-provisioning never clobbers real tool keys).
+
+### C2. LiteLLM iframe "refused to connect" right after the wizard
+- **Root cause**: the wizard job (`set-domain.sh` → `reload-env.sh`) kept running ~90s after the portal
+  became usable; `reload-env.sh` ran `docker compose up -d caddy` **and** `docker compose restart caddy`
+  (22:37:38). Any iframe loaded during that window got a TCP refusal and stayed on Chrome's error page.
+  The Caddy SSO chain itself was verified clean (no `X-Frame-Options`/`frame-ancestors` blockers).
+- **Fix**:
+  - [reload-env.sh](../scripts/control/reload-env.sh) (`lines 1231–1246`): skip the redundant restart when `up -d` already
+    recreated/started Caddy (comparing `CADDY_CID_BEFORE`/`CADDY_STARTED_BEFORE` vs `AFTER`; admin API stays `off`).
+  - [ViewportFrame.tsx](../packages/brainsOS-portal/src/components/ViewportFrame.tsx) (`handleTransientErrorLoad` at `lines 32–62`, invoked in `onLoad` at `lines 439–443`): if an iframe load
+    lands on the browser error page (`''`, `chrome-error://`, or cross-origin error), retry with backoff (`1500 * (attempts + 1)` ms, up to 8 attempts).
+
+### Live verification on `i-0ca0b1c41937d7bfb` (after hot-deploying C1–C2 fixes)
+```
+[WARN] OpenBao is initialized but was never provisioned (no least-privilege tokens found); regenerating a one-time root token...
+[SUCCESS] Regenerated one-time OpenBao root token for provisioning (revoked after setup).
+[SUCCESS] Seeded tool secrets (or placeholders) into OpenBao KV v2 (secret/tools).
+[SUCCESS] Configured OpenBao Authentik OIDC login (.../application/o/openbao-vault/, default_role=admin).
+[SUCCESS] Revoked initial OpenBao root token; least-privilege writer & OIDC-sync tokens active.
+```
+Headless Chrome (logged in as the wizard superuser), every Portal tab:
+
+| Tab | Result |
+|---|---|
+| LiteLLM | `/ui/?login=success` — "LiteLLM Dashboard" |
+| LangFuse | `/project/brainsos/sessions` — "Sessions \| Langfuse" |
+| OpenBao | `/ui/vault/auth?with=oidc` — `auth_url` now `200` (was `403`) |
+| Egress | `/efw/#/flows` — mitmproxy |
+| Editor | `/editor/?folder=/data` — code-server |
+| GitLeaf | `/git/` dashboard; `jsm/agent-box` page `200` |
+| Mail | SOGo Inbox (5) |
+
+Historical hot-patch gates at C1–C2 verification time: `bash -n` all scripts ✅, `verify-no-private-refs.sh` ✅, portal `tsc --noEmit` + `vite build` ✅, `pytest -k "secret or openbao or reload or portal"` → 63 passed.
+
+### C3. Langfuse "Request Timed Out" after ~14h uptime (ClickHouse memory starvation)
+- **Symptom**: Langfuse UI toasts `Request Timed Out ... scores.getScoreColumns`; web/worker logs show
+  `MEMORY_LIMIT_EXCEEDED ... maximum: 1.00 GiB`; ClickHouse at 293% CPU, RSS pinned at its 1 GiB cap.
+- **Root cause**: actual Langfuse data was tiny (152 events). ClickHouse's own diagnostic system logs
+  (`text_log`, `trace_log`, `part_log`, `processors_profile_log`, `metric_log`, ... ~16M rows / ~400 MiB)
+  grew continuously; their background merges kept RSS at the cap so every user query was rejected.
+- **Fix**:
+  - New [low-memory.xml](../config/clickhouse/low-memory.xml) (server): disables 18 high-churn diagnostic system logs (`<... remove="1"/>`),
+    bounds `query_log` (3-day TTL), and shrinks background pools (2×2) with consistent `<merge_tree>` thresholds (`<= 2*2`).
+  - New [low-memory-users.xml](../config/clickhouse/low-memory-users.xml) (default profile): `max_threads=2`,
+    per-query 768 MiB cap (`805306368`), external GROUP BY/ORDER BY spill at 256 MiB (`268435456`).
+  - [memory-limits.xml](../config/clickhouse/memory-limits.xml): server cap 1 GiB → 1.5 GiB (`1610612736`);
+    [compose.telemetry.yml](../docker/compose/compose.telemetry.yml) (`lines 200, 211–212`): container `1280m` → `1792m`, mounts both XML profiles `:ro`.
+  - [setup-lens.sh](../scripts/setup/setup-lens.sh) (`lines 140–141, 203–213`): recreates ClickHouse if `low-memory.xml` isn't mounted,
+    and idempotently drops orphaned disabled system-log + superseded `query_log_N` MergeTree tables.
+- **Live result** (applied via `reload-env.sh` + `setup-lens.sh --pre-up`): ClickHouse 293% CPU / 1.2 GiB →
+  ~5% CPU / 548 MiB; zero `MEMORY_LIMIT` errors in Langfuse web/worker logs; Sessions page loads.
+
+### C4. Portal OIDC/Proxy login `"Redirect URI Error"` on fresh domain
+- **Symptom**: On a fresh domain, Portal / Authentik ProxyProvider login failed with `"Redirect URI Error"` during the `/outpost.goauthentik.io/callback?X-authentik-auth-callback=true` or root `?X-authentik-auth-callback=true` callback.
+- **Root cause**: Authentik matches `ProxyProvider.redirect_uris` as regular expressions (`fullmatch`). While [reload-env.sh](../scripts/control/reload-env.sh) (`lines 940–945`) already escaped callback URLs with `re.escape(u)`, [setup-portal.sh](../scripts/setup/setup-portal.sh) wrote raw unescaped URL strings in its `ak shell` block, so the literal `?` acted as a regex quantifier and failed to match the callback URL.
+- **Fix** ([setup-portal.sh](../scripts/setup/setup-portal.sh), `lines 155, 184–189`): imported `re` and wrapped all 4 `ProxyProvider.redirect_uris` entries in `re.escape(u)`, achieving exact parity with `reload-env.sh`.
+
+### C5. Authentik IdP session expiry causing OIDC subsystem redirect loop after browser restart
+- **Symptom**: Closing and reopening the browser kept the Portal outpost session signed in (`ProxyProvider.access_token_validity: "days=7"`), while Authentik's default browser-session IdP cookie was dropped. Navigating to embedded OIDC subsystems (such as LiteLLM) redirected the iframe to Authentik sign-in, and `ViewportFrame.tsx`'s `window.top?.location.reload()` hit the still-valid Portal outpost cookie and bounced straight back into the failing iframe in a loop.
+- **Root cause**: [brainsos-portal.yaml](../config/authentik/blueprints/brainsos-portal.yaml) configured `access_token_validity: "days=7"` (`line 45`) and `refresh_token_validity: "days=30"` (`line 46`) on `brainsOS Portal Ingress`, but left `default-authentication-login` (`authentik_stages_user_login.userloginstage`) at Authentik's browser-session default (`session_duration` unset).
+- **Fix**:
+  - [brainsos-portal.yaml](../config/authentik/blueprints/brainsos-portal.yaml) (`lines 96–104`): added blueprint entry `default-authentication-login` (`authentik_stages_user_login.userloginstage`) with `session_duration: "days=7"` to match `ProxyProvider.access_token_validity`.
+  - [ViewportFrame.tsx](../packages/brainsOS-portal/src/components/ViewportFrame.tsx) (`redirectTopWindowOnIframeAuth` at `lines 73–88`, invoked in `onLoad` at `lines 447–449`): replaced `window.top?.location.reload()` on iframe auth/invalidation paths with a 60-second `sessionStorage`-rate-limited (`brainsos:iframe-auth-redirect-at`) `window.top?.location.assign('/flows/-/default/authentication/?next=' + encodeURIComponent(back))`, routing the top window cleanly through sign-in and returning to the active tab without looping even if the IdP session expires independently.
+
+### Addendum Backlog Status
+- [ ] Wizard UI should keep polling the setup job until `completed` instead of handing off to the portal while `reload-env.sh` is still restarting services *(open — deferred beyond `0.5.3-rc7`)*.
+- [x] Regression test: cold-boot order `setup-portal.sh --sync-oidc` before full `setup-secrets.sh` must leave OpenBao provisioned *(resolved in `0.5.3-rc7` Prep below via `packages/brainsOS-appliance/tests/test_rc7_coldboot_regressions.py`)*.
+
+---
+
+## `0.5.3-rc7` Prep: Tier 1 Regression Coverage, Refreshed Local Gates & Step 6 Review Gate
+
+### Summary of `0.5.3-rc7` Cold-Boot & Soak Fixes (C1–C5)
+
+| Fix | Scope / Files | Summary |
+| --- | --- | --- |
+| **C1** | `scripts/setup/setup-secrets.sh` (`lines 266–272, 303–328, 467–474, 478–485`) | Guard `--sync-oidc` against initializing OpenBao; self-heal initialized vaults lacking least-privilege tokens via `regenerate_root_token()` + OTP; preserve existing `secret/tools` when `bao kv get` succeeds. |
+| **C2** | `scripts/control/reload-env.sh` (`lines 1231–1246`), `packages/brainsOS-portal/src/components/ViewportFrame.tsx` (`lines 32–62, 439–443`) | Skip redundant `docker compose restart caddy` when `up -d` already recreated/started Caddy; retry transient iframe error pages (`chrome-error://` / blank) up to 8 times with backoff. |
+| **C3** | `config/clickhouse/low-memory.xml`, `config/clickhouse/low-memory-users.xml`, `config/clickhouse/memory-limits.xml`, `docker/compose/compose.telemetry.yml` (`lines 200, 211–212`), `scripts/setup/setup-lens.sh` (`lines 140–141, 203–213`) | Disable 18 high-churn ClickHouse diagnostic system logs, bound `query_log` (3-day TTL), cap pools (`2×2`) & per-query/server/container memory (`256 MiB spill < 768 MiB query < 1.5 GiB server < 1792 MiB container`), auto-recreate ClickHouse when `low-memory.xml` is missing, and prune stale diagnostic MergeTree tables. |
+| **C4** | `scripts/setup/setup-portal.sh` (`lines 155, 184–189`) | Import `re` and wrap all 4 `ProxyProvider.redirect_uris` callback patterns in `re.escape(u)`, matching `reload-env.sh`. |
+| **C5** | `config/authentik/blueprints/brainsos-portal.yaml` (`lines 96–104`), `packages/brainsOS-portal/src/components/ViewportFrame.tsx` (`lines 73–88, 447–449`) | Persist `default-authentication-login` `session_duration: "days=7"` matching `ProxyProvider.access_token_validity`; replace `window.top?.location.reload()` with 60s-guarded top-window `/flows/-/default/authentication/?next=...` redirect. |
+
+### Tier 1 Regression Test Coverage (`packages/brainsOS-appliance/tests/test_rc7_coldboot_regressions.py`)
+
+Added `packages/brainsOS-appliance/tests/test_rc7_coldboot_regressions.py` (`14` test functions / **`17` collected `@pytest.mark.tier1` test items**) exercising the real shell scripts (via isolated `tmp_path` + `fake_bin/docker` shims), XML/YAML configs, Compose overlays, AST/ORM-stubbed `ak shell` blocks, and Portal component guards:
+
+| Fix | Collected `@pytest.mark.tier1` Tests (17 total) | Assertions Verified |
+| --- | --- | --- |
+| **C1** *(6 items)* | `test_c1_setup_secrets_sync_oidc_skips_uninitialized_openbao`<br>`test_c1_setup_secrets_self_heals_missing_tokens_via_regenerate_root_token`<br>`test_c1_setup_secrets_skips_regenerate_root_token_when_tokens_exist` *(3 cases: `("writer", "oidc")`, `("writer",)`, `("oidc",)`)*<br>`test_c1_setup_secrets_preserves_existing_secret_tools_when_kv_get_succeeds` | `--sync-oidc` exits `0`, warns, and never invokes `bao operator init`/`generate-root`/`unseal`/`write auth/oidc`; missing-token initialized vault invokes `bao operator generate-root` with stdin unseal key (never `argv`), provisions policies/AppRole/`0600` tokens/OIDC, revokes regenerated root token, and keeps `root_token` stripped from `openbao-seal.json`; negative guard skips `generate-root` when either token file exists; existing `secret/tools` is never overwritten via `bao kv put`. |
+| **C3** *(5 items)* | `test_c3_compose_telemetry_mounts_low_memory_profiles_and_mem_limit`<br>`test_c3_clickhouse_low_memory_xml_disables_18_logs_bounds_query_log_and_pools`<br>`test_c3_clickhouse_users_and_memory_limits_budget_consistency`<br>`test_c3_setup_lens_recreates_clickhouse_when_low_memory_xml_missing`<br>`test_c3_setup_lens_skips_recreate_when_present_and_prunes_stale_tables` | `compose.telemetry.yml` sets `mem_limit: ${CLICKHOUSE_MEM_LIMIT:-1792m}` + 4 `:ro` mounts without `compose.appliance.yml` overrides; `low-memory.xml` removes exact 18 logs, sets 3-day `query_log` TTL, `2×2` pools, and `merge_tree` caps `<= 4`; memory ladder `256 MiB == 256 MiB < 768 MiB < 1.5 GiB < 1792 MiB` (`>= 256 MiB` headroom); `setup-lens.sh --pre-up` recreates when `low-memory.xml` is absent, or skips recreate and runs `DROP TABLE IF EXISTS system.<name> SYNC;` for all 18 disabled logs + `query_log_N`. |
+| **C4** *(4 items)* | `test_c4_setup_portal_ast_and_escaped_proxy_redirect_uris`<br>`test_c4_setup_portal_and_reload_env_proxy_redirect_parity`<br>`test_c4_setup_portal_fake_docker_execution` *(2 cases: `demo.brainsos.ai`, `local.brainsos.ai`)* | AST verifies `import re` + `re.escape`; stubbed `ak shell` execution verifies all 4 escaped regex patterns `re.fullmatch` literal URLs and reject unescaped `?`/`.` ambiguities; exact parity with `reload-env.sh` (`redirect_uris`, `external_host`, `cookie_domain`, `days=7` / `days=30`); full behavioral `setup-portal.sh` run via `fake_bin/docker` captures expected `ProxyProvider` fields. |
+| **C5** *(1 item)* | `test_c5_authentik_blueprint_persists_login_session_duration` | Custom `_AuthentikBlueprintLoader` verifies `default-authentication-login` (`authentik_stages_user_login.userloginstage`) has `session_duration == "days=7"`, matching `brainsOS Portal Ingress` `access_token_validity == "days=7"`. |
+| **C2** *(1 item)* | `test_c2_reload_env_single_caddy_restart_and_viewport_retry` | Verifies `CADDY_CID_BEFORE` / `CADDY_STARTED_BEFORE` / `CADDY_CID_AFTER` / `CADDY_STARTED_AFTER` single-restart guard in `reload-env.sh` and `chrome-error://` + `dataset.retryCount` + `brainsos:iframe-auth-redirect-at` + `window.top?.location.assign(` in `ViewportFrame.tsx` (paired with Portal `npm run build`). |
+
+*(Note: Tracked GitHub Issue `#431` also adds the upgraded Tier 2–4 AMI verification scripts and 92 offline unit/mock tests in `packages/brainsOS-appliance/tests/test_ami_verification_suite.py`, documented separately in [appliance-verification-test-plan.md](./appliance-verification-test-plan.md) and [2026-12-03-ticket431.md](./2026-12-03-ticket431.md).)*
+
+### Refreshed `0.5.3-rc7` Local Validation Gates
+
+Executed on branch `0.5.3` (working tree with C1–C5 fixes + Tier 1–4 verification additions):
+
+```text
+=== Gate 1: Shell Script Syntax ===
+$ find scripts packages/brainsOS-appliance docker -type f -name "*.sh" -exec bash -n {} +
+(exit 0)
+
+=== Gate 2: Docker Compose Topology (Base + Appliance Overlay) ===
+$ docker compose config -q && docker compose -f docker-compose.yml -f docker/compose/compose.appliance.yml config -q
+(exit 0)
+
+=== Gate 3: Zero Private Fleet Leakage (Rule 11 & Rule 14) ===
+$ ./scripts/verify/verify-no-private-refs.sh --ticket 431
+
+🛡️  brainsOS Private Fleet Leakage Audit (Rule 11 & Rule 14)
+
+[INFO] Auditing staged changes in git index...
+[INFO] No staged changes to audit.
+[INFO] Auditing core packages, config, scripts, and root architecture specs...
+
+[SUCCESS] Zero private fleet references found! Repository and issue tracker are clean.
+(exit 0)
+
+=== Gate 4: Portal TypeScript & Production Bundle (covers C2/C5 ViewportFrame.tsx) ===
+$ (cd packages/brainsOS-portal && npm run build) | cat
+
+> brainsos-portal@1.0.0 build
+> tsc && vite build
+
+vite v7.3.7 building client environment for production...
+transforming...
+✓ 1610 modules transformed.
+rendering chunks...
+computing gzip size...
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+dist/index.html                   1.16 kB │ gzip:   0.67 kB
+dist/assets/index-C-KZsD1d.css   48.93 kB │ gzip:   8.68 kB
+dist/assets/index-B4svbFBn.js   737.61 kB │ gzip: 193.40 kB
+✓ built in 1.25s
+(exit 0; relative ./assets/ confirmed in dist/index.html)
+
+=== Gate 5: Python Lint (Ruff & Mypy) ===
+$ .venv/bin/ruff check packages/ scripts/verify/helpers/browser_e2e.py
+All checks passed!
+$ .venv/bin/mypy packages/
+Success: no issues found in 181 source files
+(exit 0)
+
+=== Gate 6: Tier 1 Cold-Boot Regression Suite ===
+$ .venv/bin/pytest -q packages/brainsOS-appliance/tests/test_rc7_coldboot_regressions.py
+[... progress dots & 3 PytestWarning lines ...]
+17 passed, 3 warnings in 5.28s
+(exit 0)
+
+=== Gate 7: Combined Appliance Regression + Verification Harness Suites ===
+$ .venv/bin/pytest -q packages/brainsOS-appliance/tests/test_rc7_coldboot_regressions.py packages/brainsOS-appliance/tests/test_ami_verification_suite.py packages/brainsOS-appliance/tests/test_v053_ci_and_scripts.py
+[... progress dots & 3 PytestWarning lines ...]
+127 passed, 3 warnings in 34.10s
+(exit 0)
+
+=== Gate 8: Full Pytest Suite (excluding 2 pre-existing #419 assertions) ===
+$ .venv/bin/pytest -q packages/*/tests -k "not (test_f6_05_compose_telemetry_disables_langfuse_account_linking or test_t3_06_f6_f7_cognito_linking_and_self_hosted_authentik_theme)"
+[... progress dots & 3 PytestWarning lines ...]
+1234 passed, 2 skipped, 2 deselected, 3 warnings in 135.86s (0:02:15)
+(exit 0)
+```
+
+> **Honest Note on Pre-Existing `#419` Failures**: The 2 deselected tests (`test_f6_05_compose_telemetry_disables_langfuse_account_linking` at `test_e2e_v053_tier1.py:560` and `test_t3_06_f6_f7_cognito_linking_and_self_hosted_authentik_theme` at `test_e2e_v053_tier3.py:211`) are pre-existing mismatches from `#419` (`4ca399d` / `6d39a60`), which intentionally set `AUTH_CUSTOM_ALLOW_ACCOUNT_LINKING=true` in `docker/compose/compose.telemetry.yml` to fix Langfuse SSO login while those two assertions still expect `"false"`. Neither is caused by C1–C5 or `0.5.3-rc7` Prep, and both remain intentionally untouched out of scope.
+
+### Local Web Preview URLs & `ViewportFrame.tsx` Verification Note (`AGENTS.md` Step 6)
+
+Because C2/C5 modified `packages/brainsOS-portal/src/components/ViewportFrame.tsx` (`lines 32–62, 73–88`, invoked in `onLoad` at `lines 439–449`), local UI inspection uses the Portal Vite server (`packages/brainsOS-portal/vite.config.ts` binds `server: { port: 3000, host: '0.0.0.0' }` for `dev` and Vite's default `4173` for `preview`):
+
+- **Production Preview** (`cd packages/brainsOS-portal && npm run preview -- --host 0.0.0.0 --port 4173`):
+  - Localhost: `http://localhost:4173/`
+  - LAN: `http://<host-lan-ip>:4173/`
+- **Dev Server** (`cd packages/brainsOS-portal && npm run dev`):
+  - Localhost: `http://localhost:3000/`
+  - LAN: `http://<host-lan-ip>:3000/`
+- **Interaction & Rendering Points to Verify**:
+  1. Confirm Portal shell renders cleanly in desktop and `390x844` mobile viewport emulation without console/TypeScript runtime errors.
+  2. Inspect `ViewportFrame.tsx` behavior against live/mocked subsystem URLs: transient iframe error pages (`chrome-error://` or blank load) schedule backoff retries (`dataset.retryCount` up to `8` at `1500 * (attempts + 1)` ms), and Authentik flow redirects inside an iframe trigger the 60s `sessionStorage`-guarded (`brainsos:iframe-auth-redirect-at`) top-window redirect to `/flows/-/default/authentication/?next=...` instead of looping on `location.reload()`.
+  3. *(Note for human reviewer: no background dev/preview server was left running by this documentation pass; launch locally with either command above during Step 6 review.)*
+
+### `AGENTS.md` Step 6 Pre-Commit Review Gate Status
+
+- **STOPPED at `AGENTS.md` Step 6 Pre-Commit Review Gate**:
+  - Zero `git commit`, `git push`, `gh pr create`, or AMI bake operations (`scripts/control/build-ami.sh`) have been executed.
+  - Untracked `docs/epics/environmental-telemetry/` remains completely untouched and excluded.
+  - Post-mortem EC2 instances (`i-0ad11b68e1d99ddfd`, `i-0ca0b1c41937d7bfb`) remain untouched, with zero live EC2 launches.
+  - Awaiting explicit human review and approval before proceeding to Step 7 (`git commit` / `git push` / `gh pr create`) or baking `0.5.3-rc7`.

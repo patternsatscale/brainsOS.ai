@@ -1,6 +1,14 @@
 <clickhouse>
-  <!-- Bound ClickHouse memory for 8 GiB c7g.xlarge appliance baseline (#356 / #429) -->
-  <max_server_memory_usage>1073741824</max_server_memory_usage>
+  <!--
+    Ascending memory ladder across ClickHouse configs (prevents Linux OOM kills on 8 GiB hosts):
+      256 MiB external sort/group-by (low-memory-users.xml)
+      < 768 MiB per-query cap (low-memory-users.xml)
+      < 1.5 GiB server cap (below)
+      < 1792 MiB Docker cgroup mem_limit (compose.telemetry.yml)
+  -->
+  <max_server_memory_usage>1610612736</max_server_memory_usage>
+  <!-- 64 MiB cache for MergeTree primary-key index offsets (granule marks). -->
   <mark_cache_size>67108864</mark_cache_size>
+  <!-- 64 MiB cache for recently decompressed data blocks. -->
   <uncompressed_cache_size>67108864</uncompressed_cache_size>
 </clickhouse>

@@ -108,7 +108,7 @@ if ! tar -tzf "${RESOLVED_ARCHIVE}" >/dev/null 2>&1; then
   exit 1
 fi
 
-# Dry run inspection
+# Dry run inspection: lets operators preview archive paths without extracting or mutating live data.
 if [ "${DRY_RUN}" = true ]; then
   echo -e "${BOLD}Archive Contents (Dry Run):${NC}"
   echo "------------------------------------------------------------------"
@@ -122,6 +122,7 @@ fi
 # Warn and confirm
 log_warn "=================================================================="
 log_warn "WARNING: Restoring will overwrite existing files in ${DATA_ROOT}:"
+log_warn "  - agents/"
 log_warn "  - agent_memories/"
 log_warn "  - souls/"
 log_warn "  - settings/"
@@ -144,13 +145,15 @@ if [ "${FORCE}" != true ]; then
   esac
 fi
 
-# Pre-restore safety snapshot
+# Pre-restore safety snapshot: automatically backs up current state so an operator
+# can roll back if they restored the wrong archive.
 if [ "${CREATE_SAFETY_SNAPSHOT}" = true ] && [ -x "${BACKUP_DIR}/backup.sh" ]; then
   log_info "Creating pre-restore safety snapshot..."
   "${BACKUP_DIR}/backup.sh" || log_warn "Pre-restore snapshot failed; continuing with restore..."
 fi
 
-# Extract into staging area
+# Extract into a private staging directory and register an EXIT trap so partial
+# extractions are cleaned up automatically even if `cp` fails.
 STAGING_DIR=$(mktemp -d -t brainsos_restore_stage_XXXXXX 2>/dev/null || mktemp -d /tmp/brainsos_restore_stage_XXXXXX)
 cleanup() {
   if [ -d "${STAGING_DIR}" ]; then
@@ -162,8 +165,8 @@ trap cleanup EXIT
 log_info "Extracting archive into temporary staging area..."
 tar -xzf "${RESOLVED_ARCHIVE}" -C "${STAGING_DIR}"
 
-# Atomic-style sync of data planes into DATA_ROOT
-PLANES=("agent_memories" "souls" "settings" "agent_workspaces" "agent_apps" "comms" "control_plane")
+# Restore both canonical Rule 9 agent-centric partitions (`agents/`) and legacy flat directories.
+PLANES=("agents" "agent_memories" "souls" "settings" "agent_workspaces" "agent_apps" "comms" "control_plane")
 
 for plane in "${PLANES[@]}"; do
   if [ -d "${STAGING_DIR}/${plane}" ]; then
@@ -173,8 +176,8 @@ for plane in "${PLANES[@]}"; do
   fi
 done
 
-# Fix directory permissions
-chmod -R 775 "${DATA_ROOT}/agent_memories" "${DATA_ROOT}/agent_workspaces" 2>/dev/null || true
+# Ensure group-writable permissions so unprivileged container UIDs can access restored memories/workspaces.
+chmod -R 775 "${DATA_ROOT}/agents" "${DATA_ROOT}/agent_memories" "${DATA_ROOT}/agent_workspaces" 2>/dev/null || true
 
 log_success "=================================================================="
 log_success "Restoration completed successfully from $(basename "${RESOLVED_ARCHIVE}")!"

@@ -70,7 +70,10 @@ fi
 
 # 1C. logrotate-brainsos
 if command -v logrotate >/dev/null 2>&1; then
-  logrotate -d "${APPLIANCE_CONFIGS}/logrotate-brainsos" >/dev/null 2>&1 || true
+  if ! LR_OUT=$(logrotate -d "${APPLIANCE_CONFIGS}/logrotate-brainsos" 2>&1); then
+    log_error "logrotate-brainsos syntax validation failed: ${LR_OUT}"
+    exit 1
+  fi
   log_success "logrotate-brainsos syntax verified via 'logrotate -d'."
 else
   log_warn "logrotate binary not available; skipping live parser check."

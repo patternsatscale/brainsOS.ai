@@ -19,7 +19,7 @@ assignees: []
 
 ## 4. Affected Architectural Planes (BRAINS L1–L7)
 - [ ] **L7: Communications, UX & Operator IDE** (Caddy, SOGo, Signal, code-server)
-- [ ] **L6: Agent Core Units & Fleet** (`config/agents.yaml`, personas, sub-agents)
+- [ ] **L6: Agent Core Units & Fleet** (`config/default_settings/agents.yaml`, personas, sub-agents)
 - [ ] **L5: Memory Plane & Tool Sandbox** (`packages/brainsOS-memory`, OKF, workspaces)
 - [ ] **L4: Routing & Security Control Plane** (LiteLLM, mitmproxy, PostgreSQL)
 - [ ] **L3: Inference Plane** (Host Ollama, loopback models)

@@ -2,7 +2,8 @@
 import { setupPublicRedirectFlow } from "./src/flows/public-redirect.js";
 import { setupEmailIngressFlow } from "./src/flows/email-ingress.js";
 
-// Load root .env if running directly from infra/ or repo root
+// Best-effort .env load: local operators run from .env, while GitHub Actions CI
+// injects environment variables directly (no .env file exists on CI runners).
 try {
   process.loadEnvFile?.(process.cwd().endsWith("/infra") ? "../.env" : ".env");
 } catch { }
@@ -10,6 +11,8 @@ try {
 const parseList = (val?: string) =>
   val?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
 
+// SST Ion app entry point: configures `removal: "retain"` in production so
+// deleting a stack never wipes live S3 buckets or Route 53 zones.
 export default $config({
   app(input) {
     return {
@@ -55,6 +58,9 @@ export default $config({
       zoneName,
     });
 
+    // Strip raw IAM secret keys before returning stack outputs so `sst deploy` /
+    // `sst output` never prints plaintext credentials into terminal or CI logs;
+    // the real encrypted secrets remain safely stored in Pulumi state.
     const { caddyAcmeSecretAccessKey: _caddySecret, ...publicRedirectOutputs } = redirectFlow.outputs;
     const { mailWorkerSecretAccessKey: _mailWorkerSecret, ...publicEmailIngressOutputs } = emailIngressFlow.outputs;
 

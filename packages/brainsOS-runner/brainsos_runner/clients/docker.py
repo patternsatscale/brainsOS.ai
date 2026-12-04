@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 SAFE_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 SAFE_RUN_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$")
-_SAFE_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 _SAFE_TENANT_KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}_LITELLM_KEY$")
 _FORBIDDEN_KEY_ENVS = frozenset(
     {
@@ -59,6 +58,10 @@ def _mint_proxy_token(
     ttl_sec: int = 3600,
     allowed_repos: Optional[list[str]] = None,
 ) -> str:
+    # Rule 10 in-transit egress auth: mint a short-lived HMAC-SHA256 token signing
+    # {tenant, exp} (v1) or base64url({t, exp, repos}) (v2). The egress proxy verifies
+    # this signature and injects GitHub credentials upstream so raw PATs never enter
+    # the sandbox container.
     exp = int(time.time()) + max(60, ttl_sec)
     if allowed_repos is None:
         msg = f"{tenant_id}:{exp}".encode("utf-8")
@@ -103,6 +106,8 @@ def _strip_trailing_separators(raw_path: str) -> str:
 
 
 def _is_system_root_symlink(path: Path) -> bool:
+    # macOS maps /var, /tmp, and /etc to /private/{var,tmp,etc} via root symlinks;
+    # exempt only those exact OS symlinks while still rejecting user-created symlinks.
     s = str(path)
     if s in ("/var", "/tmp", "/etc") and os.path.islink(s):
         return os.path.realpath(s) == f"/private{s}"
@@ -110,6 +115,9 @@ def _is_system_root_symlink(path: Path) -> bool:
 
 
 def _has_symlink_component(raw_path: str, *, anchor_roots: tuple[str, ...] = ()) -> bool:
+    # Symlink / TOCTOU containment defense: check every path component with os.path.islink()
+    # alongside realpath() + commonpath() because realpath() alone would silently follow
+    # a symlinked mount point inside a tenant directory before Docker bind-mounts it.
     stripped = _strip_trailing_separators(raw_path)
     if os.path.islink(stripped):
         return True
@@ -306,6 +314,76 @@ class EphemeralDockerRunnerClient(RunnerClient):
             return os.path.join(data_dir_env, "agents")
         return ""
 
+    def _resolve_tenant_subdir(
+        self,
+        stripped_path: Optional[str],
+        subdir_name: str,
+        tenant_id: Optional[str],
+        *,
+        raw_display: str = "",
+    ) -> Optional[Path]:
+        """Resolve and validate a per-tenant 'workspace' or 'memories' directory."""
+        agents_root = self._resolve_agents_root()
+        effective_tenant = (tenant_id if tenant_id is not None else os.getenv("BRAINSOS_AGENT_ID", "")).strip()
+
+        if agents_root:
+            if not effective_tenant:
+                raise ValueError(
+                    "Tenant containment violation: tenant_id is required when BRAINSOS_AGENTS_DIR or BRAINSOS_DATA_DIR is configured"
+                )
+            clean_tenant = self._validate_tenant_id(effective_tenant)
+            agents_root_abs = _strip_trailing_separators(os.path.abspath(agents_root))
+            agents_real = os.path.realpath(agents_root_abs)
+            tenant_link = os.path.join(agents_real, clean_tenant)
+            if os.path.islink(tenant_link):
+                raise ValueError(f"Tenant containment violation: symlinked tenant root rejected ({tenant_link})")
+            tenant_root = os.path.realpath(tenant_link)
+            if os.path.commonpath([agents_real, tenant_root]) != agents_real or tenant_root == agents_real:
+                raise ValueError(f"Tenant containment violation: invalid tenant root '{tenant_root}'")
+
+            subdir_link = os.path.join(tenant_root, subdir_name)
+            if os.path.islink(subdir_link):
+                if subdir_name == "workspace":
+                    raise ValueError(f"Tenant containment violation: symlinked workspace path rejected ({subdir_link})")
+                raise ValueError(f"Tenant containment violation: symlinked memories dir rejected ({subdir_link})")
+            expected_dir = os.path.realpath(subdir_link)
+
+            if stripped_path is None:
+                if os.path.commonpath([tenant_root, expected_dir]) != tenant_root or expected_dir == tenant_root:
+                    raise ValueError(f"Tenant containment violation: {subdir_name} dir '{subdir_link}' escapes tenant root")
+                target_real = expected_dir
+            else:
+                target_real = os.path.realpath(stripped_path)
+                if _has_symlink_component(stripped_path, anchor_roots=(agents_root_abs, agents_real, tenant_root)):
+                    if subdir_name == "workspace":
+                        raise ValueError(f"Tenant containment violation: symlinked workspace path rejected ({stripped_path})")
+                    raise ValueError(f"Tenant containment violation: symlinked memory_dir rejected ({stripped_path})")
+                if os.path.commonpath([expected_dir, target_real]) != expected_dir:
+                    label = "workspace" if subdir_name == "workspace" else "memory_dir"
+                    raise ValueError(
+                        f"Tenant containment violation: {label} '{raw_display or stripped_path}' escapes '{expected_dir}'"
+                    )
+
+            resolved = Path(target_real)
+            resolved.mkdir(parents=True, exist_ok=True)
+            return resolved
+
+        # Unconfigured BRAINSOS_AGENTS_DIR / BRAINSOS_DATA_DIR mode
+        if stripped_path is None:
+            return None
+
+        clean_tenant = self._validate_tenant_id(effective_tenant) if effective_tenant else ""
+        target_real = os.path.realpath(stripped_path)
+        if _has_symlink_component(stripped_path):
+            if subdir_name == "workspace":
+                raise ValueError(f"Workspace containment violation: unsafe path '{raw_display or stripped_path}'")
+            raise ValueError(f"Tenant containment violation: symlinked memory_dir rejected ({stripped_path})")
+        _enforce_unconfigured_agent_path_boundary(stripped_path, target_real, clean_tenant, subdir_name)
+
+        resolved = Path(target_real)
+        resolved.mkdir(parents=True, exist_ok=True)
+        return resolved
+
     def _validate_workspace(self, workspace_dir: str, tenant_id: Optional[str] = None) -> Path:
         """Enforce Rule 1 (Memory Purity), Rule 4 (Host Sandboxing), and strict tenant containment."""
         raw_ws = str(workspace_dir or "").strip()
@@ -330,56 +408,13 @@ class EphemeralDockerRunnerClient(RunnerClient):
         if ".." in Path(stripped_ws).parts:
             raise ValueError(f"Workspace containment violation: unsafe path '{workspace_dir}'")
 
-        agents_root = self._resolve_agents_root()
-        effective_tenant = (tenant_id if tenant_id is not None else os.getenv("BRAINSOS_AGENT_ID", "")).strip()
-
-        if agents_root:
-            if not effective_tenant:
-                raise ValueError(
-                    "Tenant containment violation: tenant_id is required when BRAINSOS_AGENTS_DIR or BRAINSOS_DATA_DIR is configured"
-                )
-            clean_tenant = self._validate_tenant_id(effective_tenant)
-            agents_root_abs = _strip_trailing_separators(os.path.abspath(agents_root))
-            agents_real = os.path.realpath(agents_root_abs)
-            tenant_link = os.path.join(agents_real, clean_tenant)
-            if os.path.islink(tenant_link):
-                raise ValueError(f"Tenant containment violation: symlinked tenant root rejected ({tenant_link})")
-            tenant_root = os.path.realpath(tenant_link)
-            if os.path.commonpath([agents_real, tenant_root]) != agents_real or tenant_root == agents_real:
-                raise ValueError(f"Tenant containment violation: invalid tenant root '{tenant_root}'")
-
-            ws_link = os.path.join(tenant_root, "workspace")
-            if os.path.islink(ws_link):
-                raise ValueError(f"Tenant containment violation: symlinked workspace path rejected ({ws_link})")
-            expected_ws = os.path.realpath(ws_link)
-
-            if _has_symlink_component(raw_ws, anchor_roots=(agents_root_abs, agents_real, tenant_root)):
-                raise ValueError(f"Tenant containment violation: symlinked workspace path rejected ({raw_ws})")
-            if os.path.commonpath([expected_ws, real_ws]) != expected_ws:
-                raise ValueError(
-                    f"Tenant containment violation: workspace '{workspace_dir}' escapes '{expected_ws}'"
-                )
-            resolved = Path(real_ws)
-            if not resolved.exists():
-                resolved.mkdir(parents=True, exist_ok=True)
-            return resolved
-
-        # Unconfigured BRAINSOS_AGENTS_DIR / BRAINSOS_DATA_DIR mode
-        clean_tenant = self._validate_tenant_id(effective_tenant) if effective_tenant else ""
-        if _has_symlink_component(raw_ws):
-            raise ValueError(f"Workspace containment violation: unsafe path '{workspace_dir}'")
-        _enforce_unconfigured_agent_path_boundary(stripped_ws, real_ws, clean_tenant, "workspace")
-
-        resolved = Path(real_ws)
-        if not resolved.exists():
-            resolved.mkdir(parents=True, exist_ok=True)
+        resolved = self._resolve_tenant_subdir(stripped_ws, "workspace", tenant_id, raw_display=workspace_dir)
+        assert resolved is not None
         return resolved
 
     def _validate_memories(self, memory_dir: Optional[str], tenant_id: str) -> Optional[Path]:
         """Validate and resolve strictly per-tenant /memories mount path."""
         clean_tenant = self._validate_tenant_id(tenant_id)
-        agents_root = self._resolve_agents_root()
-
         if memory_dir:
             raw_mem = str(memory_dir).strip()
             stripped_mem = _strip_trailing_separators(raw_mem)
@@ -388,58 +423,14 @@ class EphemeralDockerRunnerClient(RunnerClient):
             mem_real = os.path.realpath(stripped_mem)
             if "docker.sock" in mem_real.lower():
                 raise ValueError(f"Tenant containment violation: unsafe memory_dir '{memory_dir}'")
+            return self._resolve_tenant_subdir(stripped_mem, "memories", clean_tenant, raw_display=memory_dir)
 
-            if agents_root:
-                agents_root_abs = _strip_trailing_separators(os.path.abspath(agents_root))
-                agents_real = os.path.realpath(agents_root_abs)
-                tenant_link = os.path.join(agents_real, clean_tenant)
-                if os.path.islink(tenant_link):
-                    raise ValueError(f"Tenant containment violation: symlinked tenant root rejected ({tenant_link})")
-                tenant_root = os.path.realpath(tenant_link)
-                if os.path.commonpath([agents_real, tenant_root]) != agents_real or tenant_root == agents_real:
-                    raise ValueError(f"Tenant containment violation: invalid tenant root '{tenant_root}'")
-
-                mem_link = os.path.join(tenant_root, "memories")
-                if os.path.islink(mem_link):
-                    raise ValueError(f"Tenant containment violation: symlinked memories dir rejected ({mem_link})")
-                expected_mem = os.path.realpath(mem_link)
-
-                if _has_symlink_component(raw_mem, anchor_roots=(agents_root_abs, agents_real, tenant_root)):
-                    raise ValueError(f"Tenant containment violation: symlinked memory_dir rejected ({raw_mem})")
-                if os.path.commonpath([expected_mem, mem_real]) != expected_mem:
-                    raise ValueError(
-                        f"Tenant containment violation: memory_dir '{memory_dir}' escapes '{expected_mem}'"
-                    )
-            else:
-                if _has_symlink_component(raw_mem):
-                    raise ValueError(f"Tenant containment violation: symlinked memory_dir rejected ({raw_mem})")
-                _enforce_unconfigured_agent_path_boundary(stripped_mem, mem_real, clean_tenant, "memories")
-
-            Path(mem_real).mkdir(parents=True, exist_ok=True)
-            return Path(mem_real)
-
-        if agents_root:
-            agents_root_abs = _strip_trailing_separators(os.path.abspath(agents_root))
-            agents_real = os.path.realpath(agents_root_abs)
-            tenant_link = os.path.join(agents_real, clean_tenant)
-            if os.path.islink(tenant_link):
-                raise ValueError(f"Tenant containment violation: symlinked tenant root rejected ({tenant_link})")
-            tenant_root = os.path.realpath(tenant_link)
-            if os.path.commonpath([agents_real, tenant_root]) != agents_real or tenant_root == agents_real:
-                raise ValueError(f"Tenant containment violation: invalid tenant root '{tenant_root}'")
-
-            candidate = os.path.join(tenant_root, "memories")
-            if os.path.islink(candidate):
-                raise ValueError(f"Tenant containment violation: symlinked memories dir rejected ({candidate})")
-            mem_real = os.path.realpath(candidate)
-            if os.path.commonpath([tenant_root, mem_real]) != tenant_root or mem_real == tenant_root:
-                raise ValueError(f"Tenant containment violation: memories dir '{candidate}' escapes tenant root")
-            Path(mem_real).mkdir(parents=True, exist_ok=True)
-            return Path(mem_real)
-
-        return None
+        return self._resolve_tenant_subdir(None, "memories", clean_tenant)
 
     def _resolve_tenant_litellm_key(self, request: AgentTurnRequest, clean_tenant: str) -> str:
+        # Positive allowlist check on virtual_key_env: a spoofed request cannot name
+        # LITELLM_MASTER_KEY, LANGFUSE_SECRET_KEY, or host cloud keys to exfiltrate them
+        # into the sandbox container's environment.
         explicit = str(request.extra_params.get("litellm_api_key") or "").strip()
         if explicit:
             return explicit
@@ -475,6 +466,11 @@ class EphemeralDockerRunnerClient(RunnerClient):
 
         return ""
 
+    @staticmethod
+    def _split_repo_list(raw: str) -> list[str]:
+        """Split comma-, semicolon-, or whitespace-delimited GitHub repo slugs."""
+        return [r.strip() for r in re.split(r"[,;\s]+", raw) if r.strip()]
+
     def _resolve_allowed_repos_list(self, request: AgentTurnRequest, clean_tenant: str) -> list[str]:
         tenant_upper = clean_tenant.upper().replace("-", "_")
         tenant_env_names = (
@@ -490,22 +486,16 @@ class EphemeralDockerRunnerClient(RunnerClient):
                     return repos
                 for env_name in tenant_env_names:
                     if env_name in os.environ:
-                        raw_t = os.getenv(env_name, "").strip()
-                        return [r.strip() for r in re.split(r"[,;\s]+", raw_t) if r.strip()]
+                        return self._split_repo_list(os.getenv(env_name, "").strip())
                 return []
             if isinstance(raw_extra, str):
-                return [r.strip() for r in re.split(r"[,;\s]+", raw_extra) if r.strip()]
+                return self._split_repo_list(raw_extra)
 
         for env_name in tenant_env_names:
             if env_name in os.environ:
-                raw_t = os.getenv(env_name, "").strip()
-                return [r.strip() for r in re.split(r"[,;\s]+", raw_t) if r.strip()]
+                return self._split_repo_list(os.getenv(env_name, "").strip())
 
-        raw_global = os.getenv("GITHUB_ALLOWED_REPOS", "").strip()
-        return [r.strip() for r in re.split(r"[,;\s]+", raw_global) if r.strip()]
-
-    def _resolve_allowed_repos(self, request: AgentTurnRequest, clean_tenant: str) -> str:
-        return ",".join(self._resolve_allowed_repos_list(request, clean_tenant))
+        return self._split_repo_list(os.getenv("GITHUB_ALLOWED_REPOS", "").strip())
 
     async def execute_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
         """Launch ephemeral container, pipe request, await completion, and enforce hard cleanup."""
@@ -588,6 +578,10 @@ class EphemeralDockerRunnerClient(RunnerClient):
             "localhost,127.0.0.1,host.docker.internal,litellm,brainsos-litellm,brainsos-control-litellm,sandbox-gateway,brainsos-sandbox-gateway,lens,brainsos-lens,brainsos-telemetry-lens",
         )
 
+        # Rule 9 hardened ephemeral sandbox flags:
+        # --pids-limit=256 stops fork bombs; --cap-drop=ALL + no-new-privileges block
+        # privilege escalation; --user=10001:10001 avoids root UID; --read-only +
+        # non-executable/non-setuid /tmp prevent persistent or executable payload drops.
         cmd = [
             self.docker_cmd,
             "run",

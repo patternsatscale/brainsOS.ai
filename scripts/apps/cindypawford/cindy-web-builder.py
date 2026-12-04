@@ -45,7 +45,7 @@ def find_repo_root() -> Path:
     """Discover repository root dynamically."""
     curr = Path(__file__).resolve().parent
     for p in [curr, *curr.parents]:
-        if (p / "config" / "agents.yaml").exists() or (p / ".git").exists():
+        if (p / "config" / "default_settings" / "agents.yaml").exists() or (p / ".git").exists():
             return p
     return Path("/workspace")
 
@@ -180,7 +180,12 @@ def validate_syntax(file_path: Path, content: str) -> Tuple[bool, Optional[str]]
     if file_path.suffix == ".js":
         # Check node availability
         node_bin = None
-        for candidate in ["/usr/local/bin/node", "/usr/bin/node", "node"]:
+        for candidate in [
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+            os.path.expanduser("~/.local/bin/node"),
+            "node",
+        ]:
             try:
                 res = subprocess.run([candidate, "-v"], capture_output=True, text=True)
                 if res.returncode == 0:
@@ -190,7 +195,7 @@ def validate_syntax(file_path: Path, content: str) -> Tuple[bool, Optional[str]]
                 continue
 
         if node_bin:
-            # Test syntax using node -c with content via stdin or temp file
+            # Test syntax using node -c with content via temp file
             import tempfile
             with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as tmp:
                 tmp.write(content)
@@ -268,15 +273,13 @@ CRITICAL EXECUTION RULES:
     ]
 
     raw_response = ""
-    # Try calling via OpenAI client
+    models_to_try = [model]
+    if model != "brainsos-core":
+        models_to_try.append("brainsos-core")
+
+    last_err: Optional[Exception] = None
     if openai_cls is not None:
         client = openai_cls(base_url=base_url, api_key=key)
-        # Attempt completion with primary model, fallback to brainsos-core if needed
-        models_to_try = [model]
-        if model != "brainsos-core":
-            models_to_try.append("brainsos-core")
-
-        last_err = None
         for m in models_to_try:
             try:
                 logger.info(f"Issuing sub-agent completion probe with model '{m}' to {base_url}...")
@@ -292,8 +295,42 @@ CRITICAL EXECUTION RULES:
             except Exception as exc:
                 logger.warning(f"Model '{m}' call failed: {exc}")
                 last_err = exc
-        if not raw_response.strip() and last_err:
-            raise last_err
+    else:
+        import urllib.error
+        import urllib.request
+
+        endpoint = f"{base_url.rstrip('/')}/chat/completions"
+        for m in models_to_try:
+            payload = json.dumps({
+                "model": m,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 4096,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                endpoint,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {key}",
+                },
+                method="POST",
+            )
+            try:
+                logger.info(f"Issuing urllib fallback completion probe with model '{m}' to {endpoint}...")
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                choices = body.get("choices") or []
+                if choices:
+                    raw_response = (choices[0].get("message") or {}).get("content") or ""
+                if raw_response.strip():
+                    break
+            except (urllib.error.URLError, OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.warning(f"urllib fallback for model '{m}' failed: {exc}")
+                last_err = exc
+
+    if not raw_response.strip() and last_err:
+        raise last_err
 
     # Parse JSON from response
     cleaned_json = raw_response.strip()

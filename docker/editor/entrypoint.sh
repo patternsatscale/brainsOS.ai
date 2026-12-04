@@ -141,7 +141,9 @@ mkdir -p /home/coder/.config/code-server
 } > /home/coder/.config/code-server/config.yaml
 chmod 600 /home/coder/.config/code-server/config.yaml
 
-# 2b. Internal CA Trust Assembly (non-root user-writable bundle; resets safely if caddy_root.crt is 0-byte)
+# 2b. Internal CA Trust Assembly (non-root user-writable bundle; resets safely if caddy_root.crt is 0-byte).
+# Uses mktemp + mv -f so concurrent readers never observe a half-written CA bundle, and lets
+# curl/requests/git/node trust internal Caddy/OpenBao TLS without requiring root.
 SYSTEM_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
 CADDY_ROOT_CA="/etc/ssl/caddy/root.crt"
 OPENBAO_ROOT_CA="/etc/ssl/openbao/ca.crt"
@@ -234,52 +236,6 @@ def key_returns_models(k, require_nonempty=False):
         except Exception:
             pass
     return False
-
-def provision_operator_key(op_k, master_k):
-    if not master_k:
-        return op_k
-    try:
-        for del_payload in (
-            {"keys": [op_k]},
-            {"key_aliases": ["brainsOs.console", "brainsOS.console", "brainsos-operator"]},
-        ):
-            req_del = urllib.request.Request(
-                "http://litellm:4000/key/delete",
-                data=json.dumps(del_payload).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {master_k}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            try:
-                urllib.request.urlopen(req_del, timeout=3).read()
-            except Exception:
-                pass
-
-        gen_payload = {
-            "key": op_k,
-            "key_alias": "brainsOs.console",
-            "user_id": "admin",
-            "max_budget": float(os.environ.get("LITELLM_DEFAULT_MAX_BUDGET", "25.0")),
-            "models": [],
-        }
-        req_gen = urllib.request.Request(
-            "http://litellm:4000/key/generate",
-            data=json.dumps(gen_payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {master_k}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req_gen, timeout=4) as resp:
-            gen_data = json.loads(resp.read().decode("utf-8"))
-            if gen_data.get("key"):
-                return str(gen_data["key"])
-    except Exception:
-        pass
-    return op_k
 
 def write_configs(active_key):
     try:
@@ -533,7 +489,6 @@ def write_configs(active_key):
         pass
 
 op_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPERATOR_LITELLM_KEY") or ""
-master_key = ""
 
 existing_key = ""
 if os.path.exists(lm_json_path):
@@ -624,7 +579,7 @@ if [ ! -f /home/coder/.aider.conf.yml ]; then
   } > /home/coder/.aider.conf.yml
 fi
 
-# 6. Export CA environment variables into user shell (combined CA bundle when caddy_root.crt is non-empty, else system CAs)
+# 5. Export CA environment variables into user shell (combined CA bundle when caddy_root.crt is non-empty, else system CAs)
 if [ -f /home/coder/.bashrc ]; then
   grep -v -E '^(export (NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|GIT_SSL_CAINFO)=|unset NODE_EXTRA_CA_CERTS)' /home/coder/.bashrc > /tmp/bashrc.clean 2>/dev/null || true
   mv -f /tmp/bashrc.clean /home/coder/.bashrc 2>/dev/null || true
@@ -662,9 +617,7 @@ if [ -t 1 ] && [ -z "${BRAINSOS_BANNER_SHOWN:-}" ]; then
 fi
 EOF
 
-# 7. Complete initialization and launch code-server
-
-# 7. Configure default folder view in coder.json to open /data as single workspace
+# 6. Configure default folder view in coder.json (/data) and launch code-server
 CODER_JSON="/home/coder/.local/share/code-server/coder.json"
 cat << 'EOF' > "${CODER_JSON}"
 {

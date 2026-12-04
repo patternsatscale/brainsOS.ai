@@ -27,6 +27,7 @@ def _require_runner_auth(request: Request) -> None:
     auth_hdr = (request.headers.get("Authorization") or "").strip()
     bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
     provided = x_token or bearer_tok
+    # Constant-time comparison prevents timing side-channel leaks of RUNNER_AUTH_TOKEN.
     if not provided or not secrets.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing X-Runner-Token / Authorization")
 
@@ -127,6 +128,7 @@ async def serve_ui(request: Request):
     yaml_cfg = load_yaml_config()
     json_cfg = load_json_config()
 
+    # Escape quotes (`quote=True`) before interpolating config strings into HTML attributes (prevents stored XSS).
     default_model = html_lib.escape(str(yaml_cfg.get("model", {}).get("default", "brainsos-core")), quote=True)
     base_url = html_lib.escape(str(yaml_cfg.get("model", {}).get("base_url", "http://litellm:4000/v1")), quote=True)
     terminal_on = bool(json_cfg.get("capabilities", {}).get("shell_enabled", True))

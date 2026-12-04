@@ -6,17 +6,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 ROOT_DIR="${REPO_ROOT}"
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${ROOT_DIR}/data}"
@@ -33,13 +30,35 @@ if [ ! -d "${CINDY_ROOT}" ]; then
 fi
 SITE_DIR="${CINDY_ROOT}/site"
 
-COMMIT_OR_TAG="${1:-HEAD~1}"
+COMMIT_OR_TAG="HEAD~1"
 DRY_RUN=false
+POSITIONAL_SET=false
 
-for arg in "$@"; do
-  case "$arg" in
+# Parse flags independently from positional ref so `--dry-run` works even when
+# passed as `$1` (`./rollback-cindypawford-com.sh --dry-run`).
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --dry-run)
       DRY_RUN=true
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $(basename "$0") [--dry-run] [COMMIT_OR_TAG]"
+      exit 0
+      ;;
+    -*)
+      echo "[ERROR] Unknown option: $1" >&2
+      exit 1
+      ;;
+    *)
+      if [ "${POSITIONAL_SET}" = false ]; then
+        COMMIT_OR_TAG="$1"
+        POSITIONAL_SET=true
+      else
+        echo "[ERROR] Unexpected extra argument: $1" >&2
+        exit 1
+      fi
+      shift
       ;;
   esac
 done

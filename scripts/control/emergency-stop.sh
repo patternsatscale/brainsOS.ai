@@ -6,37 +6,43 @@
 # Or full fleet shutdown:              ./scripts/control/emergency-stop.sh [all]
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: e2e tests copy emergency-stop.sh alone into tmp_path.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
 
-# Load environment variables
+# Load environment variables (set -a exports keys to child commands).
 if [ -f .env ]; then
   set -a
   . ./.env
@@ -91,16 +97,19 @@ else
 fi
 log_warn "========================================================"
 
-# Helper to revoke key in LiteLLM
+# Defense-in-depth: kill/pause containers AND revoke LiteLLM virtual keys so an
+# external caller holding a leaked token cannot keep billing completions.
 revoke_key() {
   local key_to_revoke="$1"
   if [ -n "${key_to_revoke}" ] && [ -n "${MASTER_KEY}" ]; then
     log_info "Attempting to revoke virtual key '${key_to_revoke}' via LiteLLM API (${LITELLM_URL})..."
+    local json_payload
+    json_payload="$(python3 -c 'import json, sys; print(json.dumps({"keys": [sys.argv[1]]}))' "${key_to_revoke}")"
     HTTP_CODE=$(curl -s --max-time 3 -o /dev/null -w "%{http_code}" \
       -X POST "${LITELLM_URL}/key/delete" \
       -H "Authorization: Bearer ${MASTER_KEY}" \
       -H "Content-Type: application/json" \
-      -d "{\"keys\": [\"${key_to_revoke}\"]}" 2>/dev/null || echo "000")
+      --data-binary "${json_payload}" 2>/dev/null || echo "000")
 
     if [ "${HTTP_CODE}" = "200" ]; then
       log_success "Virtual key revoked successfully in LiteLLM: ${key_to_revoke}"
@@ -127,6 +136,7 @@ stop_host_worker() {
   fi
 
   if command -v pkill >/dev/null 2>&1; then
+    # Bracket [b] avoids pkill -f matching its own command line.
     if pkill -TERM -f "[b]rainsos_agent.worker" 2>/dev/null; then
       stopped=true
     fi
@@ -178,7 +188,8 @@ if [ "${TARGET_TENANT}" != "all" ]; then
     fi
   fi
 
-  # Resolve tenant virtual key safely via printenv (#387)
+  # Resolve tenant virtual key safely via printenv (#387) — avoids dynamic code
+  # execution when constructing the variable name from TARGET_TENANT.
   UPPER_TENANT=$(echo "${TARGET_TENANT}" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
   TENANT_VAR_NAME="${UPPER_TENANT}_LITELLM_KEY"
   KEY_VAL=""
@@ -235,14 +246,15 @@ else
     MANIFEST_PATH="${REPO_ROOT}/config/default_settings/agents.yaml"
   fi
 
-  # Revoke all manifest keys if possible
+  # Revoke all manifest keys if possible (single-quoted 'EOF' blocks Bash $-expansion).
   if [ -n "${MANIFEST_PATH}" ] && command -v python3 >/dev/null 2>&1; then
     BRAINSOS_ESTOP_MANIFEST="${MANIFEST_PATH}" \
     BRAINSOS_ESTOP_MASTER_KEY="${MASTER_KEY}" \
     BRAINSOS_ESTOP_LITELLM_URL="${LITELLM_URL}" \
-    python3 - << 'EOF' 2>/dev/null || true
+    python3 - << 'EOF' || log_warn "Manifest virtual key revocation encountered an error (containers halted)."
 import json
 import os
+import sys
 import urllib.request
 import yaml
 
@@ -271,8 +283,8 @@ if os.path.exists(manifest_path) and master_key and litellm_url:
             with urllib.request.urlopen(req, timeout=3) as resp:
                 if resp.status == 200:
                     print(f"[SUCCESS] Revoked key for {aid}")
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(f"[WARN] Could not revoke key for {aid}: {exc}\n")
 EOF
   fi
 

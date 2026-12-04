@@ -40,27 +40,43 @@ echo "[3/6] Running shell syntax checks (bash -n)..."
 find "${REPO_ROOT}/scripts" "${REPO_ROOT}/packages/brainsOS-appliance" -type f -name "*.sh" -exec bash -n {} +
 
 echo "[4/6] Validating Docker Compose appliance configuration..."
-TMP_COMPOSE_ENV=""
-COMPOSE_ENV_ARGS=()
-if [ ! -f "${REPO_ROOT}/.env" ] && [ -f "${REPO_ROOT}/.env.example" ]; then
-  TMP_COMPOSE_ENV="$(mktemp)"
-  trap 'rm -f "${TMP_COMPOSE_ENV}"' EXIT
-  while IFS= read -r _line || [ -n "${_line}" ]; do
-    case "${_line}" in
-      ""|\#*) continue ;;
-      *=*)
-        _k="${_line%%=*}"
-        _v="${_line#*=}"
-        _k="${_k#"${_k%%[![:space:]]*}"}"
-        _k="${_k%"${_k##*[![:space:]]}"}"
-        [ -z "${_v}" ] && _v="verify-dummy-${_k}"
-        printf '%s=%s\n' "${_k}" "${_v}" >> "${TMP_COMPOSE_ENV}"
-        ;;
-    esac
-  done < "${REPO_ROOT}/.env.example"
-  COMPOSE_ENV_ARGS=("--env-file" "${TMP_COMPOSE_ENV}")
+_COMPOSE_ENV_HELPER="${SCRIPT_DIR}/helpers/compose_env.sh"
+if [ -f "${_COMPOSE_ENV_HELPER}" ]; then
+  # shellcheck source=helpers/compose_env.sh
+  source "${_COMPOSE_ENV_HELPER}"
+else
+  TMP_COMPOSE_ENV=""
+  COMPOSE_ENV_ARGS=()
+  brainsos_prepare_compose_env_args() {
+    local repo_root="$1"
+    TMP_COMPOSE_ENV=""
+    COMPOSE_ENV_ARGS=()
+    if [ ! -f "${repo_root}/.env" ] && [ -f "${repo_root}/.env.example" ]; then
+      TMP_COMPOSE_ENV="$(mktemp)"
+      local _line _k _v
+      while IFS= read -r _line || [ -n "${_line}" ]; do
+        case "${_line}" in
+          ""|\#*) continue ;;
+          *=*)
+            _k="${_line%%=*}"; _v="${_line#*=}"
+            _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"
+            [ -z "${_v}" ] && _v="verify-dummy-${_k}"
+            printf '%s=%s\n' "${_k}" "${_v}" >> "${TMP_COMPOSE_ENV}"
+            ;;
+        esac
+      done < "${repo_root}/.env.example"
+      COMPOSE_ENV_ARGS=("--env-file" "${TMP_COMPOSE_ENV}")
+    fi
+  }
+  brainsos_cleanup_compose_env() {
+    if [ -n "${TMP_COMPOSE_ENV:-}" ] && [ -f "${TMP_COMPOSE_ENV}" ]; then rm -f "${TMP_COMPOSE_ENV}"; fi
+  }
 fi
-docker compose "${COMPOSE_ENV_ARGS[@]}" -f "${REPO_ROOT}/docker-compose.yml" -f "${REPO_ROOT}/docker/compose/compose.appliance.yml" config -q
+brainsos_prepare_compose_env_args "${REPO_ROOT}"
+trap brainsos_cleanup_compose_env EXIT
+# Why: Under `set -u`, `"${ARR[@]}"` crashes on Bash 3.2/older Bash 4.x when
+# ARR is empty (`()`). `${ARR[@]+"${ARR[@]}"}` expands to zero words if empty.
+docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} -f "${REPO_ROOT}/docker-compose.yml" -f "${REPO_ROOT}/docker/compose/compose.appliance.yml" config -q
 
 echo "[5/6] Running private fleet reference audit..."
 "${REPO_ROOT}/scripts/verify/verify-no-private-refs.sh"

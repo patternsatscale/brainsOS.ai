@@ -14,8 +14,8 @@ Closes #<!-- issue number here, e.g. Closes #123 -->
 
 ### Architectural Planes Affected (BRAINS L1–L7)
 - [ ] **L7: Communications, UX & Operator IDE** (Caddy, SOGo, Signal, code-server)
-- [ ] **L6: Agent Core Units & Fleet** (`config/agents.yaml`, personas, sub-agents)
-- [ ] **L5: Memory Plane & Tool Sandbox** (`packages/titan_memory`, OKF markdown, workspaces)
+- [ ] **L6: Agent Core Units & Fleet** (`config/default_settings/agents.yaml`, personas, sub-agents)
+- [ ] **L5: Memory Plane & Tool Sandbox** (`packages/brainsOS-memory`, OKF markdown, workspaces)
 - [ ] **L4: Routing, Security & Control Plane** (LiteLLM, mitmproxy egress, PostgreSQL DB)
 - [ ] **L3: Inference Plane** (Ollama, vLLM, host loopback models)
 - [ ] **L2: Virtualization & Isolated Bridge Networks** (Docker Compose, bridge networks)
@@ -30,7 +30,8 @@ Closes #<!-- issue number here, e.g. Closes #123 -->
 # Example verification script output:
 find scripts -type f -name "*.sh" -exec bash -n {} +
 docker compose config -q
-./scripts/control/sync-agents.sh --check
+./scripts/verify/verify-no-private-refs.sh
+pytest packages/*/tests
 ```
 
 ---

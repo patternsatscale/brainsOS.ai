@@ -26,6 +26,17 @@ def test_check_tcp_success():
         mock_sock.connect.assert_called_once_with(("127.0.0.1", 25))
 
 
+def test_check_tcp_closes_socket_on_connect_error():
+    with patch("socket.socket") as mock_sock_cls:
+        mock_sock = MagicMock()
+        mock_sock.connect.side_effect = OSError("refused")
+        mock_sock_cls.return_value = mock_sock
+        ok, msg = check_tcp("127.0.0.1", 25)
+        assert ok is False
+        assert "refused" in msg
+        mock_sock.close.assert_called_once()
+
+
 def test_probe_all_services_mocked():
     services = [
         ("Test HTTP", "http://test.local", "HTTP"),

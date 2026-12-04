@@ -93,7 +93,19 @@ entries:
     attrs:
       title: "brainsOS • Operator Sign In"
 
+  # 6b. Persist the Authentik SSO session for 7 days to match the Portal outpost
+  # session (proxy provider access_token_validity=days=7). With the default
+  # browser-session cookie, closing the browser kept the Portal signed in but
+  # dropped the IdP session, so OIDC subsystems (LiteLLM) bounced to login in a loop.
+  - identifiers:
+      name: "default-authentication-login"
+    model: authentik_stages_user_login.userloginstage
+    attrs:
+      session_duration: "days=7"
+
   # 7. LiteLLM Groups Scope Mapping
+  # Exposes the user's Authentik groups (e.g. "authentik Admins") in the OIDC `groups` claim
+  # so downstream apps like LiteLLM and OpenBao can enforce Role-Based Access Control (RBAC).
   - identifiers:
       scope_name: "groups"
     model: authentik_providers_oauth2.scopemapping
@@ -130,6 +142,7 @@ entries:
       authorization_flow: !Find [authentik_flows.flow, [slug, "default-provider-authorization-implicit-consent"]]
       include_claims_in_id_token: true
       issuer_mode: "per_provider"
+      # Use email as the OIDC `sub` (subject) identifier so LiteLLM/OpenBao user records stay readable and stable.
       sub_mode: "user_email"
       signing_key: !Find [authentik_crypto.certificatekeypair, [name, "authentik Self-signed Certificate"]]
       property_mappings:

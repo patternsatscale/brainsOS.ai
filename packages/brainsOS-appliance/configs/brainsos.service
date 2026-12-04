@@ -1,3 +1,5 @@
+# Starts the brainsOS appliance Docker Compose topology once firstboot succeeds
+# and applies iptables IMDS egress blocking via imds-guard.sh immediately after.
 [Unit]
 Description=brainsOS Appliance Container Topology
 Documentation=https://brainsos.ai

@@ -5,32 +5,39 @@
 # background daemons, and removes runtime data and .env for a fresh install test.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: test_v053_ci_and_scripts.py copies destroy.sh alone into tmp_path.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
@@ -96,10 +103,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Resolve data directory from .env if present
+# Resolve data directory from .env if present (strip both double and single quotes from env-upsert.sh).
 DATA_DIR="${BRAINSOS_DATA_DIR:-}"
 if [ -f .env ]; then
-  RESOLVED_DATA=$(grep "^BRAINSOS_DATA_DIR=" .env 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
+  RESOLVED_DATA=$(grep "^BRAINSOS_DATA_DIR=" .env 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)
   if [ -n "${RESOLVED_DATA}" ]; then
     DATA_DIR="${RESOLVED_DATA}"
   fi
@@ -124,7 +131,7 @@ echo ""
 
 if [ "${FORCE}" != true ] && [ -t 0 ]; then
   echo -e "${YELLOW}${BOLD}WARNING:${NC} This will reset the brainsOS platform state:"
-  echo "  - Stop and remove all 21 brainsOS Docker containers"
+  echo "  - Stop and remove all brainsOS Docker containers"
   echo "  - Delete all Docker volumes and isolated bridge networks"
   echo "  - Terminate background host processes (Ollama, Queue Worker, DGX bridge)"
   if [ "${INCLUDE_DATA}" = true ]; then
@@ -162,11 +169,13 @@ if [ -x "${REPO_ROOT}/scripts/control/start-control-plane.sh" ]; then
   "${REPO_ROOT}/scripts/control/start-control-plane.sh" stop 2>/dev/null || true
 fi
 
-# Terminate any lingering background workers or host engines
-pkill -f "brainsos_agent.worker" 2>/dev/null || true
-pkill -f "litellm" 2>/dev/null || true
-pkill -f "ollama serve" 2>/dev/null || true
-pkill -9 -f "brainsos" 2>/dev/null || true
+# Terminate targeted background workers/daemons (use [x] regex bracket tricks so
+# pkill -f never matches its own shell/path and avoids broad "brainsos" self-kills).
+pkill -f "[b]rainsos_agent.worker" 2>/dev/null || true
+pkill -f "[b]rainsos_telemetry.system" 2>/dev/null || true
+pkill -f "[s]ocat TCP4.*11434" 2>/dev/null || true
+pkill -f "[l]itellm" 2>/dev/null || true
+pkill -f "[o]llama serve" 2>/dev/null || true
 
 # Remove PID and lock files
 if [ -d "${DATA_DIR}/control_plane" ]; then
@@ -218,7 +227,7 @@ if [ "${INCLUDE_DATA}" = true ]; then
              "${DATA_DIR}/queue" \
              "${DATA_DIR}/telemetry" \
              "${DATA_DIR}/agents"/*/workspace \
-             "${DATA_DIR}/agents/bawtford/apps/cindypawford/site" \
+             "${DATA_DIR}/agents"/*/apps/*/site \
              "${DATA_DIR}/agent_workspaces" \
              "${DATA_DIR}/agent_apps/cindypawford/site" \
              "${DATA_DIR}/.vscode" 2>/dev/null || true

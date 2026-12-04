@@ -7,30 +7,16 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .config import find_repo_root as _find_repo_root
 from .config import get_data_dir, get_settings_dir
 
 logger = logging.getLogger("brainsos_agent.prompts")
 
 
-def _find_repo_root(start: Path | None = None) -> Path:
-    """Discovers the root directory of the repository or appliance installation."""
-    if "BRAINSOS_ROOT" in os.environ:
-        return Path(os.environ["BRAINSOS_ROOT"]).resolve()
-
-    search_starts = [start] if start else [Path.cwd(), Path(__file__).resolve().parent]
-    for cur in search_starts:
-        if cur is None:
-            continue
-        cur = cur.resolve()
-        for parent in [cur, *cur.parents]:
-            if (
-                (parent / "config" / "default_settings").is_dir()
-                or (parent / "config" / "default_agents").is_dir()
-                or (parent / ".git").exists()
-            ):
-                return parent
-
-    return Path.cwd().resolve()
+def _channel_filename(channel: str) -> str:
+    """Normalize a channel name into a lowercase '<channel>.md' filename."""
+    norm_channel = channel.lower().strip()
+    return norm_channel if norm_channel.endswith(".md") else f"{norm_channel}.md"
 
 
 def _strip_frontmatter(content: str) -> str:
@@ -125,11 +111,7 @@ def resolve_channel_prompt(
     3. settings/prompts/channels/{channel}.md (fleet-wide live setting)
     4. config/default_settings/prompts/channels/{channel}.md (core default)
     """
-    norm_channel = channel.lower().strip()
-    if not norm_channel.endswith(".md"):
-        filename = f"{norm_channel}.md"
-    else:
-        filename = norm_channel
+    filename = _channel_filename(channel)
 
     base = Path(base_dir).resolve() if base_dir else _find_repo_root()
 
@@ -173,11 +155,8 @@ def render_inbound_envelope(
     base_dir: Path | str | None = None,
 ) -> str:
     """Wraps an incoming user message turn in a structured envelope with channel metadata."""
-    norm_channel = channel.lower().strip()
-    if not norm_channel.endswith(".md"):
-        filename = f"{norm_channel}.md"
-    else:
-        filename = norm_channel
+    filename = _channel_filename(channel)
+    norm_channel = filename[:-3]
 
     template: str | None = None
     for prompts_dir in get_prompts_dirs(base_dir):
@@ -246,11 +225,15 @@ def assemble_system_prompt(
     # 2. Base Persona from SOUL.md / SoulResolver
     persona_text = (resolved_soul or "").strip()
     if not persona_text and getattr(profile, "soul", None):
-        from .souls import resolve_soul
+        from .souls import SoulNotFoundError, resolve_soul
 
         try:
             persona_text = resolve_soul(profile.soul, base_dir=base_dir)
-        except Exception:
+        except SoulNotFoundError:
+            logger.debug("Soul '%s' not found via resolve_soul; falling back to soul_path", profile.soul)
+            persona_text = ""
+        except Exception as e:
+            logger.warning("Unexpected error resolving soul '%s': %s", profile.soul, e)
             persona_text = ""
     if not persona_text and getattr(profile, "soul_path", None) and profile.soul_path.exists():
         try:

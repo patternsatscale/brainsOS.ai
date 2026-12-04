@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # brainsOS: Standalone Fleet Launcher & Launch-Template CLI Wizard
-# Tickets #377 / #380 (Milestone v0.5.1)
+# Tickets #377 / #380 (Milestone v0.5.3)
 #
 # 100% standalone, zero-repo-dependency utility for macOS (Bash 3.2+), Linux,
 # WSL, and AWS CloudShell. Requires only: bash, aws CLI v2, and python3.
+# IMPORTANT: Never source scripts/lib/ here; --emit-script base64-encodes this file alone.
 #
 # Quick Install & Run on Any Work Computer:
 #   curl -fsSL https://raw.githubusercontent.com/patternsatscale/brainsOS.ai/main/scripts/control/launch-fleet.sh -o launch-fleet.sh
@@ -31,7 +32,7 @@
 
 set -euo pipefail
 
-VERSION="0.5.1"
+VERSION="0.5.3"
 
 if [ -t 1 ] || [ -t 2 ]; then
   BOLD='\033[1m'
@@ -228,8 +229,9 @@ require_aws() {
     log_info "Run 'aws sso login' or 'aws configure' and try again."
     exit 1
   fi
-  AWS_ACCOUNT_ID="$(IDENT="${ident}" python3 -c 'import json,os; print(json.loads(os.environ["IDENT"]).get("Account",""))')"
-  AWS_CALLER_ARN="$(IDENT="${ident}" python3 -c 'import json,os; print(json.loads(os.environ["IDENT"]).get("Arn",""))')"
+  IFS=$'\t' read -r AWS_ACCOUNT_ID AWS_CALLER_ARN < <(
+    IDENT="${ident}" python3 -c 'import json,os; d=json.loads(os.environ["IDENT"]); print(d.get("Account","") + "\t" + d.get("Arn",""))'
+  )
 }
 
 clean_domain() {
@@ -381,7 +383,12 @@ build_roster_lines() {
 import os, re
 count = int(os.environ["COUNT"])
 prefix = re.sub(r"[^a-z0-9-]+", "", os.environ.get("PREFIX", "user").lower()).strip("-") or "user"
-if prefix in {"admin", "akadmin", "root", "api", "www", "mail", "sogo", "git", "proxy"}:
+# Keep reserved hostnames identical across --count and --participants to avoid route/mail collisions.
+reserved = {
+    "admin", "akadmin", "root", "system", "operator", "api", "www",
+    "mail", "sogo", "git", "proxy", "lens", "langfuse", "ns1", "ns2",
+}
+if prefix in reserved:
     prefix = f"{prefix}-box"
 width = max(2, len(str(count)))
 for i in range(1, count + 1):
@@ -696,13 +703,31 @@ execute_fleet_launch() {
       log_error "Could not find EC2 Launch Template '${LAUNCH_TEMPLATE}' (version ${LT_VERSION}) in ${AWS_REGION}."
       return 1
     fi
-    lt_id="$(J="${lt_json}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["id"])')"
-    lt_name="$(J="${lt_json}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["name"])')"
-    lt_base_ud="$(J="${lt_json}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["user_data"])')"
-    lt_iam_profile="$(J="${lt_json}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["iam_profile"])')"
-    lt_image_id="$(J="${lt_json}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["image_id"])')"
-    lt_inst_type="$(J="${lt_json}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["instance_type"])')"
-    lt_tags_json="$(J="${lt_json}" python3 -c 'import json,os; print(json.dumps(json.loads(os.environ["J"])["instance_tags"]))')"
+    # Parse all 7 fields in a single Python process; NUL delimiter safely preserves multi-line user_data.
+    {
+      IFS= read -r -d '' lt_id
+      IFS= read -r -d '' lt_name
+      IFS= read -r -d '' lt_base_ud
+      IFS= read -r -d '' lt_iam_profile
+      IFS= read -r -d '' lt_image_id
+      IFS= read -r -d '' lt_inst_type
+      IFS= read -r -d '' lt_tags_json
+    } < <(
+      J="${lt_json}" python3 -c '
+import json, os, sys
+d = json.loads(os.environ["J"])
+fields = [
+    d.get("id", ""),
+    d.get("name", ""),
+    d.get("user_data", ""),
+    d.get("iam_profile", ""),
+    d.get("image_id", ""),
+    d.get("instance_type", ""),
+    json.dumps(d.get("instance_tags", {})),
+]
+sys.stdout.write("\0".join(fields) + "\0")
+'
+    )
     log_info "Using Launch Template: ${lt_name} (${lt_id}, version ${LT_VERSION})"
   fi
 
@@ -1035,15 +1060,27 @@ PY
     fi
 
     local m_name m_id m_rver m_ami m_type m_iam
-    m_name="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["name"])')"
-    m_id="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["id"])')"
-    m_rver="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["resolved_version"])')"
-    m_ami="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["image_id"])')"
-    m_type="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["instance_type"])')"
-    m_iam="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["iam_profile"])')"
-    lt_ud_domain="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["ud_base_domain"])')"
-    lt_ud_zone="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["ud_zone_id"])')"
-    lt_ud_email="$(J="${lt_meta}" python3 -c 'import json,os; print(json.loads(os.environ["J"])["ud_email"])')"
+    {
+      IFS= read -r -d '' m_name
+      IFS= read -r -d '' m_id
+      IFS= read -r -d '' m_rver
+      IFS= read -r -d '' m_ami
+      IFS= read -r -d '' m_type
+      IFS= read -r -d '' m_iam
+      IFS= read -r -d '' lt_ud_domain
+      IFS= read -r -d '' lt_ud_zone
+      IFS= read -r -d '' lt_ud_email
+    } < <(
+      J="${lt_meta}" python3 -c '
+import json, os, sys
+d = json.loads(os.environ["J"])
+keys = (
+    "name", "id", "resolved_version", "image_id", "instance_type",
+    "iam_profile", "ud_base_domain", "ud_zone_id", "ud_email",
+)
+sys.stdout.write("\0".join(str(d.get(k, "")) for k in keys) + "\0")
+'
+    )
 
     printf "\n  %b✔ Selected:%b %s (%s, v%s)\n" "${GREEN}" "${NC}" "${m_name}" "${m_id}" "${m_rver}" >&2
     printf "    • AMI ID        : %s\n" "${m_ami:-<will auto-discover brainsos-* ARM64>}" >&2

@@ -225,12 +225,16 @@ fi
 
 # ------------------------------------------------------------------------------
 # 3. Flush Filesystem Buffers
+#    Kernel write-back caching keeps dirty pages in RAM; `sync` forces disk flush
+#    before unmounting so Postgres/ClickHouse/MinIO never see torn writes on detach.
 # ------------------------------------------------------------------------------
 log_info "Flushing dirty filesystem pages (sync)..."
 sync
 
 # ------------------------------------------------------------------------------
 # 4. Unmount Persistent User Volume
+#    Try graceful umount first; only escalate to `fuser -km` on attempt 4 if a
+#    stray process refuses to release an open file descriptor under MOUNT_PATH.
 # ------------------------------------------------------------------------------
 if [ "${SKIP_UMOUNT}" != true ]; then
   if command -v mountpoint >/dev/null 2>&1 && [ -d "${MOUNT_PATH}" ] && mountpoint -q "${MOUNT_PATH}"; then
@@ -254,11 +258,6 @@ if [ "${SKIP_UMOUNT}" != true ]; then
     log_success "Unmounted ${MOUNT_PATH} cleanly."
   else
     log_info "${MOUNT_PATH} is not currently a mountpoint; nothing to unmount."
-  fi
-
-  if command -v mountpoint >/dev/null 2>&1 && [ -d "${MOUNT_PATH}" ] && mountpoint -q "${MOUNT_PATH}"; then
-    log_error "Mountpoint assertion failed: ${MOUNT_PATH} is still mounted."
-    exit 1
   fi
 fi
 

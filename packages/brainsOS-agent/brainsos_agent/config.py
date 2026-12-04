@@ -6,6 +6,32 @@ import os
 from pathlib import Path
 
 
+def find_repo_root(start: Path | None = None) -> Path:
+    """Discover the root directory of the brainsOS repository or appliance installation.
+
+    Checks BRAINSOS_ROOT first, then walks upward from `start` (or CWD / package dir)
+    looking for default config markers or `.git` so callers work from any subdir.
+    """
+    if "BRAINSOS_ROOT" in os.environ:
+        return Path(os.environ["BRAINSOS_ROOT"]).resolve()
+
+    search_starts = [start] if start else [Path.cwd(), Path(__file__).resolve().parent]
+    for cur in search_starts:
+        if cur is None:
+            continue
+        cur = cur.resolve()
+        for parent in [cur, *cur.parents]:
+            if (
+                (parent / "config" / "default_souls").is_dir()
+                or (parent / "config" / "default_settings").is_dir()
+                or (parent / "config" / "default_agents").is_dir()
+                or (parent / ".git").exists()
+            ):
+                return parent
+
+    return Path.cwd().resolve()
+
+
 def get_data_dir() -> Path:
     """Return root runtime data directory from BRAINSOS_DATA_DIR or default to ./data."""
     return Path(os.getenv("BRAINSOS_DATA_DIR", "./data")).resolve()

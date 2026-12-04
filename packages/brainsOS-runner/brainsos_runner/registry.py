@@ -57,6 +57,8 @@ class RunnerRegistry:
                 command=config.command,
             )
 
+        # Note: local_script is intentionally omitted from default factories and must be
+        # explicitly registered via register_client_factory() if needed.
         self._client_factories["warm_http"] = _create_warm_http
         self._client_factories["ephemeral_docker"] = _create_ephemeral_docker
 

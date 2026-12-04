@@ -6,31 +6,27 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+# Why: Provide inline logging fallbacks when copied standalone without `scripts/lib/`.
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 cd "${REPO_ROOT}"
@@ -47,6 +43,15 @@ elif [ -f .env.example ]; then
 fi
 
 AGENT_ID="${AGENT_ID:-bawtford}"
+RUNNER_SERVICE="runner-hermes"
+CONTAINER="brainsos-agent-runner-hermes"
+if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qw "brainsos-agent-${AGENT_ID}"; then
+  RUNNER_SERVICE="agent-${AGENT_ID}"
+  CONTAINER="brainsos-agent-${AGENT_ID}"
+fi
+MANIFEST_FILE="${REPO_ROOT}/data/settings/agents.yaml"
+[ -f "${MANIFEST_FILE}" ] || MANIFEST_FILE="${REPO_ROOT}/config/default_settings/agents.yaml"
+
 DATA_ROOT="${BRAINSOS_DATA_DIR:-${REPO_ROOT}/data}"
 
 CINDY_ROOT="${DATA_ROOT}/agents/bawtford/apps/cindypawford"
@@ -71,11 +76,14 @@ log_info "  Running Cindy Pawford Genesis Archive & Seal-and-Reset Suite  "
 log_info "================================================================="
 
 # ------------------------------------------------------------------------------
-# Step 1: Manifest Synchronization & Compose Syntax
+# Step 1: Declarative Manifest & Compose Syntax
 # ------------------------------------------------------------------------------
-log_info "Step 1: Validating fleet manifest synchronization..."
-"${REPO_ROOT}/scripts/control/sync-agents.sh" --check
-log_success "Fleet manifest drift check passed."
+log_info "Step 1: Validating declarative fleet manifest & compose syntax..."
+[ -f "${MANIFEST_FILE}" ] || {
+  log_error "Missing declarative agents manifest (${MANIFEST_FILE})."
+  exit 1
+}
+log_success "Declarative manifest verified (${MANIFEST_FILE})."
 
 docker compose config -q
 log_success "Docker Compose syntax validated successfully."
@@ -83,9 +91,9 @@ log_success "Docker Compose syntax validated successfully."
 # ------------------------------------------------------------------------------
 # Step 2: Ensure Container is Running
 # ------------------------------------------------------------------------------
-log_info "Step 2: Checking agent container status..."
+log_info "Step 2: Checking runner container status..."
 if ! docker ps --format '{{.Names}}' | grep -qw "${CONTAINER}"; then
-  docker compose up -d "agent-${AGENT_ID}"
+  docker compose up -d "${RUNNER_SERVICE}"
   sleep 2
 fi
 
@@ -101,7 +109,9 @@ log_success "Container '${CONTAINER}' is running."
 # ------------------------------------------------------------------------------
 log_info "Step 3: Verifying immutable vault isolation (Rule 4)..."
 
-# Ensure apps/cindypawford/archive is NOT mounted into container
+# Ensure apps/cindypawford/archive is NOT mounted into container.
+# Why: Check both Docker's mount table and in-container `test -d` so the agent has
+# neither a direct `/app/archive` bind mount nor indirect access via a parent mount.
 ARCHIVE_MOUNT=$(docker inspect "${CONTAINER}" --format '{{range .Mounts}}{{if eq .Destination "/app/archive"}}{{.Source}}{{end}}{{end}}')
 if [ -n "${ARCHIVE_MOUNT}" ]; then
   log_error "Security violation: Archive is mounted directly inside agent container at /app/archive!"
@@ -195,7 +205,9 @@ cat << EOF > "${SITE_DIR}/recap.json"
 }
 EOF
 
-# Touch .archive-ready flag
+# Touch .archive-ready flag.
+# Mechanism: Because the sandboxed agent cannot invoke host scripts (Rule 4), it
+# touches `.archive-ready` inside `/app/html` as a signal for host-side `process-cindy-reset.sh`.
 touch "${SITE_DIR}/.archive-ready"
 log_info "Placed .archive-ready trigger in ${SITE_DIR}."
 
@@ -279,6 +291,7 @@ fi
 log_info "Step 7: Cleaning up test verification artifacts..."
 
 rm -rf "${TEST_SNAPSHOT_DIR}"
+# Mechanism: `git -C` targets the site repository without altering this script's cwd.
 git -C "${SITE_DIR}" tag -d "${TEST_TAG}" >/dev/null 2>&1 || true
 git -C "${SITE_DIR}" checkout . >/dev/null 2>&1 || true
 git -C "${SITE_DIR}" clean -fd >/dev/null 2>&1 || true

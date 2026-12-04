@@ -4,6 +4,7 @@
 # Self-contained backup tool for external private fleet data repositories.
 # ==============================================================================
 
+# Exit immediately on command errors (-e), unset variables (-u), or failed pipeline stages (-o pipefail).
 set -euo pipefail
 
 GREEN='\033[0;32m'
@@ -35,6 +36,7 @@ show_help() {
   echo "  --help, -h          Display this help documentation"
   echo ""
   echo "Data Planes Backed Up:"
+  echo "  - Agents:     ${DATA_ROOT}/agents"
   echo "  - Memories:   ${DATA_ROOT}/agent_memories"
   echo "  - Souls:      ${DATA_ROOT}/souls"
   echo "  - Settings:   ${DATA_ROOT}/settings"
@@ -102,7 +104,8 @@ log_info "Initializing standalone brainsOS data plane backup..."
 log_info "Target Data Root: ${DATA_ROOT}"
 log_info "Backup Archive:   ${ARCHIVE_PATH}"
 
-# Create staging directory
+# Create a private temp staging directory and register an EXIT trap so it is
+# always removed even if copying or compression fails partway through.
 STAGING_DIR=$(mktemp -d -t brainsos_backup_stage_XXXXXX 2>/dev/null || mktemp -d /tmp/brainsos_backup_stage_XXXXXX)
 cleanup() {
   if [ -d "${STAGING_DIR}" ]; then
@@ -111,7 +114,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Package Open Knowledge Format (OKF) Memories
+# 0. Package Canonical Agent-Centric Fleet Trees (Rule 9: agents/<id>/{SOUL.md,memories/,workspace/,apps/,subagents/})
+if [ -d "${DATA_ROOT}/agents" ]; then
+  log_info "  [+] Packaging Agent Fleet Partitions (agents)..."
+  mkdir -p "${STAGING_DIR}/agents"
+  cp -a "${DATA_ROOT}/agents/." "${STAGING_DIR}/agents/" 2>/dev/null || true
+fi
+
+# 1. Package Open Knowledge Format (OKF) Memories (legacy flat layout)
 if [ -d "${DATA_ROOT}/agent_memories" ]; then
   log_info "  [+] Packaging Memories (agent_memories)..."
   mkdir -p "${STAGING_DIR}/agent_memories"
@@ -164,7 +174,8 @@ if [ -d "${DB_SOURCE}" ]; then
   cp -a "${DB_SOURCE}/." "${STAGING_DIR}/control_plane/litellm_db/" 2>/dev/null || true
 fi
 
-# Exclude runtime sockets and pid files from staging
+# Strip transient runtime IPC sockets, PID files, and lock files from staging before
+# tarring so a restored daemon never refuses to boot due to a stale PID/lock file.
 find "${STAGING_DIR}" -type s -delete 2>/dev/null || true
 find "${STAGING_DIR}" -type f -name "*.pid" -delete 2>/dev/null || true
 find "${STAGING_DIR}" -type f -name "*.sock" -delete 2>/dev/null || true
@@ -174,7 +185,8 @@ find "${STAGING_DIR}" -type f -name "*.lock" -delete 2>/dev/null || true
 log_info "Compressing data planes into ${ARCHIVE_NAME}..."
 tar -czf "${ARCHIVE_PATH}" -C "${STAGING_DIR}" .
 
-# Verify archive integrity
+# Read back the tarball index (`tar -tzf`) to confirm gzip stream & header integrity
+# before pruning older backups.
 if tar -tzf "${ARCHIVE_PATH}" >/dev/null 2>&1; then
   ARCHIVE_SIZE=$(du -h "${ARCHIVE_PATH}" | cut -f1)
   log_success "Backup completed successfully: ${ARCHIVE_NAME} (${ARCHIVE_SIZE})"

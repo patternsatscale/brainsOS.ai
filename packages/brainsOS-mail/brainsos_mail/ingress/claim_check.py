@@ -40,7 +40,11 @@ def validate_approved_s3_key(key: str) -> str:
     if not isinstance(key, str) or not key:
         raise ValueError("S3 key must be a non-empty string")
 
-    # Bounded fixed-point URL-decoding catches multi-encoded payloads before policy checks.
+    # Why a bounded fixed-point loop (instead of single-pass unquote):
+    # An attacker can double-encode '..' as '%252e%252e'. A single unquote() turns it into
+    # '%2e%2e' (evading a naive '..' check), and a downstream decoder later turns it into
+    # '..' traversal. Checking every intermediate pass catches multi-layer encoding, while
+    # _MAX_S3_KEY_UNQUOTE_PASSES = 16 bounds CPU work against nested '%25%25...' DoS inputs.
     candidates = [key]
     current = key
     for _ in range(_MAX_S3_KEY_UNQUOTE_PASSES):
@@ -66,7 +70,8 @@ def validate_approved_s3_key(key: str) -> str:
         if posixpath.normpath(candidate) != candidate:
             raise ValueError(f"Non-normalized S3 key rejected: {key!r}")
 
-    # Sanitizer emits approved/${messageId}.json with [A-Za-z0-9._-]+; reject '%' altogether.
+    # Fail-closed defense: sanitizer-approved keys ('approved/<messageId>.json') never need
+    # percent-encoding, so reject any '%' character outright.
     if "%" in key:
         raise ValueError(f"Percent-encoded characters not permitted in S3 key: {key!r}")
 
@@ -80,6 +85,9 @@ def fetch_approved_payload(
     expected_bucket: str | None = None,
 ) -> Dict[str, Any]:
     """Downloads and deserializes the approved email JSON payload from S3."""
+    # Fail-closed bucket pinning: reject whitespace/control characters and require an exact
+    # match against expected_bucket so a spoofed SQS claim-check cannot redirect S3 reads
+    # to an untrusted bucket.
     if (
         not isinstance(bucket, str)
         or not bucket

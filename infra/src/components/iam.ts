@@ -1,50 +1,11 @@
 /// <reference path="../../.sst/platform/config.d.ts" />
 
-export function createMailSanitizerPolicy(
-  stage: string,
-  bucketArn: any,
-  queueArn: any
-) {
-  const cleanStage = stage.toLowerCase().replace(/[^a-zA-Z0-9]/g, "-");
-
-  return new aws.iam.Policy(`BrainsOSMailSanitizerPolicy-${cleanStage}`, {
-    name: `brainsos-mail-sanitizer-policy-${cleanStage}`,
-    description: "Least-privilege policy for external email sanitizer Lambda",
-    policy: $interpolate`{
-      "Version": "2012-10-17",
-      "Statement": [
-        {
-          "Sid": "S3RawAccess",
-          "Effect": "Allow",
-          "Action": [
-            "s3:GetObject",
-            "s3:DeleteObject"
-          ],
-          "Resource": "${bucketArn}/raw/*"
-        },
-        {
-          "Sid": "S3ProcessedWrite",
-          "Effect": "Allow",
-          "Action": [
-            "s3:PutObject"
-          ],
-          "Resource": [
-            "${bucketArn}/approved/*",
-            "${bucketArn}/quarantine/*"
-          ]
-        },
-        {
-          "Sid": "SQSSendMessage",
-          "Effect": "Allow",
-          "Action": [
-            "sqs:SendMessage"
-          ],
-          "Resource": "${queueArn}"
-        }
-      ]
-    }`,
-  });
-}
+/**
+ * Least-privilege AWS IAM users, access keys, and policies for brainsOS cloud ingress:
+ *   1. Mail Worker (`brainsos-mail-worker-*`): polls SQS, reads/deletes `approved/` S3 emails, sends via SES.
+ *   2. SES Sender (`brainsos-ses-sender-policy`): outbound SES send-only policy attached to the appliance role.
+ *   3. Caddy ACME (`brainsos-caddy-acme-*`): DNS-01 solver restricted strictly to `_acme-challenge.*.TXT` records.
+ */
 
 export function createMailWorkerCredentials(
   stage: string,
@@ -101,6 +62,8 @@ export function createMailWorkerCredentials(
     policyArn: workerPolicy.arn,
   });
 
+  // Mark secret attributes encrypted in Pulumi state and wrap with $util.secret() so
+  // `sst deploy` / `sst output` never prints plaintext IAM keys to stdout or CI logs.
   const workerKey = new aws.iam.AccessKey(
     `BrainsOSMailWorkerKey-${cleanStage}`,
     { user: workerUser.name },
@@ -114,6 +77,7 @@ export function createMailWorkerCredentials(
   };
 }
 
+// Least-privilege outbound-only SES policy for verified appliance mail domains.
 export function createSesSenderPolicy() {
   return new aws.iam.Policy("BrainsOSSesSenderPolicy", {
     name: "brainsos-ses-sender-policy",
@@ -169,6 +133,8 @@ export function createCaddyAcmeCredentials(subdomain: string, zoneId: any) {
       ]
     }`,
   });
+  // Note on the Condition block above: `ForAllValues:StringLike` locks Caddy strictly to
+  // `_acme-challenge.*.TXT` records, preventing DNS hijacking of `A`, `MX`, or `NS` records.
 
   const caddyAcmeUser = new aws.iam.User("BrainsOSCaddyAcmeUser", {
     name: `brainsos-caddy-acme-${subdomain}`,

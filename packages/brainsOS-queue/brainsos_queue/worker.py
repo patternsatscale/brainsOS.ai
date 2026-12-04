@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
@@ -45,6 +46,8 @@ class FIFOQueueWorker:
         self.worker_id = worker_id or f"worker-{id(self):x}"
         self.lease_timeout_sec = lease_timeout_sec
 
+        # Rule 3 Hardware Serialization: semaphore caps simultaneous handlers so parallel
+        # LLM requests cannot thrash the unified LPDDR5x memory bus.
         self._semaphore = asyncio.Semaphore(concurrency)
         self._running = False
         self._loop_task: asyncio.Task | None = None
@@ -62,8 +65,8 @@ class FIFOQueueWorker:
 
     def start(self) -> asyncio.Task:
         """Start the background worker loop."""
-        if self._running:
-            return self._loop_task  # type: ignore
+        if self._running and self._loop_task is not None:
+            return self._loop_task
 
         self._running = True
         self._loop_task = asyncio.create_task(self._main_loop())
@@ -73,6 +76,21 @@ class FIFOQueueWorker:
             self.concurrency,
         )
         return self._loop_task
+
+    async def _acquire_next_task(self) -> Task | None:
+        """Acquire the next eligible task, supporting duck-typed queues without acquire_task."""
+        if hasattr(self.queue, "acquire_task"):
+            return await self.queue.acquire_task(
+                worker_id=self.worker_id,
+                lease_timeout_sec=self.lease_timeout_sec,
+            )
+        return await self.queue.dequeue()
+
+    def _spawn_task(self, task: Task) -> None:
+        """Launch _process_task in the background and track it until completion."""
+        t = asyncio.create_task(self._process_task(task))
+        self._active_tasks.add(t)
+        t.add_done_callback(self._active_tasks.discard)
 
     async def stop(self, drain: bool = False, timeout: float = 10.0) -> None:
         """Stop worker processing.
@@ -91,18 +109,10 @@ class FIFOQueueWorker:
                 if pending_count == 0 and len(self._active_tasks) == 0:
                     break
                 # Dequeue remaining tasks if loop stopped
-                if hasattr(self.queue, "acquire_task"):
-                    task = await self.queue.acquire_task(
-                        worker_id=self.worker_id,
-                        lease_timeout_sec=self.lease_timeout_sec,
-                    )
-                else:
-                    task = await self.queue.dequeue()
+                task = await self._acquire_next_task()
                 if task:
                     await self._semaphore.acquire()
-                    t = asyncio.create_task(self._process_task(task))
-                    self._active_tasks.add(t)
-                    t.add_done_callback(self._active_tasks.discard)
+                    self._spawn_task(task)
                 await asyncio.sleep(0.05)
 
         if self._loop_task and not self._loop_task.done():
@@ -119,19 +129,16 @@ class FIFOQueueWorker:
     async def _main_loop(self) -> None:
         """Main dispatcher loop."""
         while self._running:
+            slot_acquired = False
             try:
                 # Wait for available concurrency slot before popping task
                 await self._semaphore.acquire()
+                slot_acquired = True
 
-                if hasattr(self.queue, "acquire_task"):
-                    task = await self.queue.acquire_task(
-                        worker_id=self.worker_id,
-                        lease_timeout_sec=self.lease_timeout_sec,
-                    )
-                else:
-                    task = await self.queue.dequeue()
+                task = await self._acquire_next_task()
                 if not task:
                     self._semaphore.release()
+                    slot_acquired = False
                     # Wait for new items or sleep poll_interval
                     if hasattr(self.queue.backend, "wait_for_item"):
                         await self.queue.backend.wait_for_item(self.queue.name, timeout=self.poll_interval)
@@ -139,14 +146,17 @@ class FIFOQueueWorker:
                         await asyncio.sleep(self.poll_interval)
                     continue
 
-                # Spawn task execution in background holding the acquired semaphore slot
-                t = asyncio.create_task(self._process_task(task))
-                self._active_tasks.add(t)
-                t.add_done_callback(self._active_tasks.discard)
+                # Spawn task execution in background; _process_task releases the slot in finally.
+                self._spawn_task(task)
+                slot_acquired = False
 
             except asyncio.CancelledError:
+                if slot_acquired:
+                    self._semaphore.release()
                 break
             except Exception as e:
+                if slot_acquired:
+                    self._semaphore.release()
                 logger.error("Error in queue worker dispatcher loop: %s", e)
                 await asyncio.sleep(self.poll_interval)
 
@@ -206,6 +216,7 @@ class FIFOQueueWorker:
 
     async def _heartbeat_loop(self, task: Task) -> None:
         """Keep the task lease alive while its handler runs (supports multi-hour handlers)."""
+        # Renew at 1/3 of lease_timeout_sec so at least 2 heartbeats succeed before expiry.
         interval = max(1.0, self.lease_timeout_sec / 3.0)
         while True:
             await asyncio.sleep(interval)
@@ -225,6 +236,8 @@ class FIFOQueueWorker:
                 result = await self.handler(task)
             finally:
                 heartbeat.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat
             duration_ms = (time.perf_counter() - start_perf) * 1000.0
             task.mark_completed(result=result)
             await self.queue.update_task(task)
@@ -242,7 +255,8 @@ class FIFOQueueWorker:
                 extra={"error": str(e)},
             )
 
-            # If retries remain, back off before making task eligible for retry
+            # Exponential backoff: backoff_base * 2^(retries - 1) before retrying;
+            # once retries reach max_retries, mark_failed() moves the task to DEAD_LETTER.
             if task.status == TaskStatus.FAILED:
                 backoff_delay = self.backoff_base * (2 ** (task.retries - 1))
                 logger.info(
@@ -253,9 +267,11 @@ class FIFOQueueWorker:
                     backoff_delay,
                 )
                 await asyncio.sleep(backoff_delay)
-                # Signal readiness for next pickup
-                if hasattr(self.queue.backend, "_get_event"):
-                    self.queue.backend._get_event(task.queue).set()
+                # update_task() already set the event when marking FAILED, but _process_task
+                # kept _semaphore held during backoff; if another worker cleared the event
+                # while polling empty, notify() wakes _main_loop immediately for the retry.
+                if hasattr(self.queue.backend, "notify"):
+                    self.queue.backend.notify(task.queue)
             else:
                 logger.error("Task %s moved to DEAD_LETTER after %d retries", task.id, task.retries)
         finally:

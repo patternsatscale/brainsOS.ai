@@ -22,9 +22,11 @@ log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
 if [ -z "${REPO_ROOT}" ]; then
+  # Mechanism: Walk parent directories for canonical repo markers when `git` is
+  # unavailable (e.g. copied into an isolated temp directory without `.git`).
   _check_dir="${SCRIPT_DIR}"
   while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+    if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
       REPO_ROOT="${_check_dir}"
       break
     fi
@@ -191,9 +193,7 @@ fi
 # ------------------------------------------------------------------------------
 log_info "Probing Langfuse health endpoints..."
 
-LOCAL_HEALTH_BODY=$(curl -s "http://localhost:${LANGFUSE_PORT}/api/public/health" 2>/dev/null || true)
 LOCAL_HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${LANGFUSE_PORT}/api/public/health" 2>/dev/null || echo "000")
-REMOTE_HEALTH_BODY=$(curl -s "${LANGFUSE_HOST}/api/public/health" 2>/dev/null || true)
 REMOTE_HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${LANGFUSE_HOST}/api/public/health" 2>/dev/null || echo "000")
 
 if [ "${LOCAL_HEALTH_CODE}" = "200" ]; then
@@ -237,7 +237,7 @@ if [ -n "${ACTIVE_ENDPOINT}" ]; then
   # Check sessions REST endpoint (enabled in dual mode)
   if [ -n "${LANGFUSE_PUBLIC_KEY}" ] && [ -n "${LANGFUSE_SECRET_KEY}" ]; then
     SESSIONS_RESP=$(curl -s -u "${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}" "${ACTIVE_ENDPOINT}/api/public/sessions" 2>/dev/null || echo "{}")
-    SESSIONS_TOTAL=$(echo "${SESSIONS_RESP}" | python3 -c "import sys, json; print(json.load(sys.stdin).get('meta', {}).get('totalItems', 0))" 2>/dev/null || echo "0")
+    SESSIONS_TOTAL=$(echo "${SESSIONS_RESP}" | python3 -c "import sys, json; print(int((json.load(sys.stdin).get('meta') or {}).get('totalItems') or 0))" 2>/dev/null || echo "0")
     if [ "${SESSIONS_TOTAL}" -gt 0 ]; then
       pass_check "Langfuse sessions endpoint: ACTIVE & POPULATED (${SESSIONS_TOTAL} sessions indexed on ${ACTIVE_ENDPOINT}/api/public/sessions)."
     else

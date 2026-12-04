@@ -1,3 +1,11 @@
+/**
+ * 5-Stage External Email Sanitization Pipeline (zero-trust boundary before AI agents read mail):
+ *   Stage 1 (`verifyCryptographicOrigin`): SPF/DKIM/DMARC verdicts + From: domain alignment.
+ *   Stage 2 (`verifySenderAllowlist`): fail-closed sender & dot-bounded recipient domain allowlists.
+ *   Stage 3 (`normalizeContent`): strips scripts, hidden CSS, 1x1 tracking pixels, and zero-width Unicode.
+ *   Stage 4 (`scanPromptInjection`): heuristic scan for known prompt-injection & shell-exec patterns.
+ *   Stage 5 (`envelopeContent`): strips breakout markers and wraps body in `<<<EXTERNAL_UNTRUSTED_CONTENT>>>`.
+ */
 import { ParsedMail } from "mailparser";
 import {
   ApprovedEmailPayload,
@@ -60,6 +68,8 @@ function extractDomain(addrOrDomain: string): string {
   return cleaned.replace(/\.+$/, "");
 }
 
+// Directional dot-bounded alignment: allows subdomains (`mail.example.com` under `example.com`)
+// while blocking cousin domains like `evilgmail.com` or reversed parent-child direction.
 function domainsAligned(candidate: string, fromDomain: string): boolean {
   const cand = extractDomain(candidate);
   const from = extractDomain(fromDomain);
@@ -84,6 +94,8 @@ function collectAuthResultsHeaders(headers: Map<string, any> | Record<string, an
     .filter(Boolean);
 }
 
+// RFC 5322 allows nested `(comments)` inside email headers; attackers can smuggle fake
+// `amazonses.com` or `dkim=pass` text inside comments unless stripped before parsing.
 function stripRfc5322Comments(input: string): string {
   let out = "";
   let parenDepth = 0;
@@ -445,6 +457,9 @@ export function envelopeContent(sanitizedBody: string): string {
   return `<<<EXTERNAL_UNTRUSTED_CONTENT>>>\n${safeBody}\n<<</EXTERNAL_UNTRUSTED_CONTENT>>>`;
 }
 
+// Reject emails with multiple `From:` headers, multiple addresses in `From:`, or RFC 5322
+// group syntax (`undisclosed-recipients:;`) to prevent parser-differential spoofing where
+// an upstream validator checks address A while the agent reads address B.
 function extractSingleFromAddress(parsedMail: ParsedMail): {
   valid: boolean;
   address: string;

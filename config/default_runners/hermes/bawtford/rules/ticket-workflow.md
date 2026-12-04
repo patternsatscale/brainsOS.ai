@@ -23,7 +23,7 @@ This document establishes the mandatory operating discipline for **Cindy Pawford
 3. **Target Repository Isolation**:
    - The target repository for all web canvas tickets is **`patternsatscale/CindyPawford-Online`** (cloned at `/app/html`), **not** `brainsOS`.
 4. **In-Transit Egress Routing (Rule 10)**:
-   - All Git Smart HTTP operations (`git push`, `git fetch`) and GitHub CLI commands (`gh`) must route strictly through the egress gateway (`https://github-proxy.brainsos.local`).
+   - All Git Smart HTTP operations (`git push`, `git fetch`) and GitHub CLI commands (`gh`) use standard `https://github.com` / `https://api.github.com` URLs routed through `HTTPS_PROXY` (never embed raw tokens in remotes or container env vars).
 5. **Memory Plane Purity (Rule 1)**:
    - All ticket briefs and session summaries logged to `/memories/logs/` must be 100% human-auditable Open Knowledge Format (OKF) Markdown files.
 

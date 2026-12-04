@@ -36,6 +36,9 @@ class OKFNote:
         frontmatter: dict[str, Any] = {}
         body = raw_content
 
+        # Lightweight line-by-line frontmatter parser (between leading '---' fences):
+        # supports key: value scalars, booleans, and '- item' lists without risking
+        # arbitrary YAML object tags or failing on informal markdown colons.
         match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n(.*)$", raw_content, re.DOTALL)
         if match:
             fm_text = match.group(1)
@@ -68,6 +71,7 @@ class OKFNote:
                     else:
                         frontmatter[key] = val
 
+        # Title fallback chain: explicit frontmatter -> first '# Heading' -> filename stem.
         title = frontmatter.get("title", "")
         if not title:
             header_match = re.search(r"^#\s+(.+)$", body, re.MULTILINE)

@@ -24,7 +24,11 @@ class TelemetryEvent:
     task_id: str
     agent_id: str
     event_type: str
+    # `default_factory` calls the lambda per instance so every event gets its own
+    # timestamp rather than sharing one import-time float across all instances.
     timestamp: float = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc).timestamp())
     energy_millijoules: float = 0.0
     thermal_celsius: float | None = None
+    # `default_factory=dict` prevents the classic mutable-default bug where all
+    # TelemetryEvent instances would accidentally share the same dictionary object.
     metadata: dict[str, Any] = field(default_factory=dict)

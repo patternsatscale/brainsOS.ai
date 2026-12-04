@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 
 def load_runtime_dotenv() -> None:
     """Load .env when running the ingress CLI/daemon (never at module import time)."""
+    # Deferred out of module top-level so importing brainsos_mail in libraries or tests
+    # never mutates os.environ as a hidden side effect; IngressConfig.from_env() calls it explicitly.
     try:
         from dotenv import load_dotenv
 

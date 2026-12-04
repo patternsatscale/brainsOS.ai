@@ -16,6 +16,10 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
 
+# ==============================================================================
+# 1. Run Outcomes, Session Keys, and Failure Replies
+# ==============================================================================
+
 # Terminal outcomes produced by the adapter / worker.
 RUN_COMPLETED = "completed"
 RUN_FAILED = "failed"
@@ -27,6 +31,18 @@ RUN_EMPTY = "empty"
 RUN_UNREACHABLE = "unreachable"
 
 _MAX_SESSION_LEN = 160
+
+
+def reply_subject(subject: str) -> str:
+    """Ensure email reply subjects have a single 'Re: ' prefix."""
+    return subject if subject.lower().startswith("re:") else f"Re: {subject}"
+
+
+def _strip_code_fence(text: str, *, allow_markdown: bool = False) -> str:
+    """Strip an outer ```html (or ```markdown) code fence if the entire payload is wrapped."""
+    lang_group = r"(?:html|markdown)?" if allow_markdown else r"(?:html)?"
+    match = re.match(rf"^\s*```{lang_group}\s*\n(.*?)\n\s*```\s*$", text, re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else text
 
 
 def canonical_session_id(agent_id: str, thread_id: str) -> str:
@@ -119,6 +135,11 @@ def failure_email_body(
     return "\n".join(lines)
 
 
+# ==============================================================================
+# 2. Markdown-to-HTML Formatter
+# ==============================================================================
+
+
 def _replace_markdown_links(text: str, render_fn: Any) -> str:
     """Replace Markdown [label](url) links with balanced parenthesis support in url."""
     out: list[str] = []
@@ -167,6 +188,9 @@ _INLINE_DROP_BLOCK_RE = re.compile(
 
 def _format_inline_markdown(text: str) -> str:
     """Formats inline Markdown (bold, italic, code, links) to safe HTML."""
+    # Pipeline order: (1) stash `code` spans as placeholders so Markdown/HTML rules don't
+    # alter literal code, (2) scrub raw HTML tags, (3) html.escape remaining text,
+    # (4) render bold/italic/safe links, (5) unstash code placeholders.
     code_tokens: list[str] = []
 
     def _stash_code(m: re.Match[str]) -> str:
@@ -314,11 +338,7 @@ def is_valid_html(text: str) -> bool:
     """
     if not text or not isinstance(text, str):
         return False
-    raw = text.strip()
-    # Strip optional outer code block wrapper
-    fence_match = re.match(r"^\s*```(?:html)?\s*\n(.*?)\n\s*```\s*$", raw, re.DOTALL | re.IGNORECASE)
-    if fence_match:
-        raw = fence_match.group(1).strip()
+    raw = _strip_code_fence(text.strip())
 
     if not ("<" in raw and ">" in raw):
         return False
@@ -346,6 +366,10 @@ def is_valid_html(text: str) -> bool:
 
     return True
 
+
+# ==============================================================================
+# 3. HTML & CSS XSS Sanitizer (Allowlist-Based)
+# ==============================================================================
 
 _SAFE_EMAIL_HTML_TAGS = {
     "html", "head", "title", "body",
@@ -389,6 +413,8 @@ _STYLE_FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 def _decode_css_escapes(text: str) -> str:
     """Decode CSS backslash escapes (CSS Syntax Level 3) for fail-closed inspection."""
+    # Attackers disguise CSS keywords with hex escapes or backslash-newlines (e.g.
+    # 'ex\70 ression(' or 'u\000072l('); decoding reveals the real identifier.
     text = _CSS_ESCAPE_LINE_CONT_RE.sub("", text)
 
     def _repl_hex(m: re.Match[str]) -> str:
@@ -403,6 +429,9 @@ def _decode_css_escapes(text: str) -> str:
 
 def _is_safe_url(raw_url: str, *, allow_cid: bool = False) -> bool:
     """Validate URLs against explicit safe URI schemes after iterative entity decoding."""
+    # Browsers decode HTML entities and ignore tabs/newlines inside URI schemes (e.g.
+    # 'java&#x09;script:alert(1)'), so unescape up to 5 passes and strip control chars
+    # before urlparse. Protocol-relative '//host' is blocked so it cannot inherit schemes.
     decoded = raw_url or ""
     for _ in range(5):
         next_decoded = html.unescape(decoded)
@@ -438,6 +467,9 @@ def _sanitize_style(raw_style: str) -> str:
             break
         decoded = next_decoded
 
+    # Two-layer fail-closed CSS defense:
+    # 1. Reject backslashes, CSS comments ('/*','*/'), or control chars immediately.
+    # 2. Strip comments/escapes/whitespace and test _UNSAFE_STYLE_RE as defense-in-depth.
     if "\\" in raw_style or "\\" in decoded:
         return ""
     if "/*" in raw_style or "*/" in raw_style or "/*" in decoded or "*/" in decoded:
@@ -456,6 +488,9 @@ def _sanitize_style(raw_style: str) -> str:
 
 class _AllowlistHtmlSanitizer(HTMLParser):
     """Strict allowlist HTML sanitizer preventing stored XSS in email bodies & webmail."""
+
+    # Allowlist design: only explicitly permitted tags/attributes survive; _drop_depth
+    # tracks nested <script>/<style>/<svg> blocks so their inner text never leaks out.
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
@@ -523,6 +558,7 @@ class _AllowlistHtmlSanitizer(HTMLParser):
             if not name:
                 continue
             nl = name.lower().strip()
+            # Drop all inline JS event handlers (on*) and any attribute outside the allowlist.
             if nl.startswith("on") or nl not in allowed_for_tag:
                 continue
             v = html.unescape("" if val is None else str(val))
@@ -541,6 +577,8 @@ class _AllowlistHtmlSanitizer(HTMLParser):
                 if v.lower() not in ("_blank", "_self"):
                     continue
             parts.append(f'{nl}="{html.escape(v, quote=True)}"')
+        # Prevent reverse tabnabbing: force rel="noopener noreferrer" whenever <a target=...>
+        # is set so the opened tab cannot redirect the parent webmail page via window.opener.
         if tag_lower == "a" and has_target:
             parts.append('rel="noopener noreferrer"')
         return (" " + " ".join(parts)) if parts else ""
@@ -573,9 +611,7 @@ def markdown_to_clean_html(text: str) -> str:
         return ""
 
     # Strip code block wrappers if the model wrapped the entire response
-    fence_match = re.match(r"^\s*```(?:html|markdown)?\s*\n(.*?)\n\s*```\s*$", raw, re.DOTALL | re.IGNORECASE)
-    if fence_match:
-        raw = fence_match.group(1).strip()
+    raw = _strip_code_fence(raw, allow_markdown=True)
 
     # Pre-check: If already valid HTML, sanitize through allowlist and preserve structure
     if is_valid_html(raw):
@@ -723,11 +759,7 @@ def html_to_plain_text(html_text: str) -> str:
     """Extracts human-readable plain text from HTML, preserving line breaks."""
     if not html_text:
         return ""
-    text = html_text.strip()
-    # Strip optional outer code block wrapper
-    fence_match = re.match(r"^\s*```(?:html)?\s*\n(.*?)\n\s*```\s*$", text, re.DOTALL | re.IGNORECASE)
-    if fence_match:
-        text = fence_match.group(1).strip()
+    text = _strip_code_fence(html_text.strip())
     # Code blocks
     text = re.sub(r"<pre[^>]*><code[^>]*>(.*?)</code></pre>", r"\n\1\n", text, flags=re.DOTALL | re.IGNORECASE)
     # Line breaks and paragraphs
@@ -746,6 +778,10 @@ def html_to_plain_text(html_text: str) -> str:
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
+
+# ==============================================================================
+# 4. Reply-Chain Composer & Diagnostic Preamble Scrubber
+# ==============================================================================
 
 _SALUTATION_RE = re.compile(
     r"^(?P<preamble>.+?\n\s*)(?P<greeting>(?:<(?:p|div|html|body|h[1-6])\b[^>]*>(?:<strong>|<b>)?\s*)?(?:Dear|Hello|Hi)\b[^\n]*)",
@@ -793,8 +829,7 @@ def compose_reply_body(
     email chain below it so email conversations maintain full context.
     """
     raw_output = sanitize_agent_reply(agent_output)
-    fence_match = re.match(r"^\s*```(?:html)?\s*\n(.*?)\n\s*```\s*$", raw_output, re.DOTALL | re.IGNORECASE)
-    unfenced_output = fence_match.group(1).strip() if fence_match else raw_output
+    unfenced_output = _strip_code_fence(raw_output)
 
     if is_valid_html(raw_output):
         agent_html = markdown_to_clean_html(raw_output)

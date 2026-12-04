@@ -1,7 +1,9 @@
 # ==============================================================================
 # brainsOS: Multi-Agent Fleet Manifest
-# Single source of truth for all autonomous agent units.
-# Structured top-down across architectural layers (L1 to L4).
+# Single source of truth for all autonomous agent units (AGENTS.md Rule 9).
+# Structured top-down across architectural layers:
+#   L1 (Communications: email/telegram) -> L2 (Runtime & SOUL.md persona) ->
+#   L3 (Pure OKF /memories & /workspace) -> L4 (LiteLLM key & egress proxy)
 # ==============================================================================
 
 version: "1.0"
@@ -52,7 +54,8 @@ agents:
       enabled: true
       http_proxy: "http://brainsos-net-egress-proxy:8082"
       https_proxy: "http://brainsos-net-egress-proxy:8082"
-      no_proxy: "localhost,127.0.0.1,host.docker.internal,proxy.local,litellm,brainsos-litellm-db,brainsos-infra-litellm-db,mail-server,brainsos-mail-server,brainsos-net-mail-server,.brainsos.local,*.brainsos.local,brainsos.local,.brainsos.internal,*.brainsos.internal,brainsos.internal"
+      no_proxy: "localhost,127.0.0.1,host.docker.internal,proxy.local,litellm,lens,mail-server,brainsos-mail-server,brainsos-net-mail-server,.brainsos.local,*.brainsos.local,brainsos.local,.brainsos.internal,*.brainsos.internal,brainsos.internal"
+      # Empty list fails closed under Rule 10 (blocks all GitHub repo access for this tenant).
       github_allowed_repos: []
 
     # Cross-Cutting: Observability & Evaluation
@@ -104,7 +107,7 @@ agents:
       enabled: true
       http_proxy: "http://brainsos-net-egress-proxy:8082"
       https_proxy: "http://brainsos-net-egress-proxy:8082"
-      no_proxy: "localhost,127.0.0.1,host.docker.internal,proxy.local,litellm,brainsos-litellm-db,brainsos-infra-litellm-db,mail-server,brainsos-mail-server,brainsos-net-mail-server,.brainsos.local,*.brainsos.local,brainsos.local,.brainsos.internal,*.brainsos.internal,brainsos.internal"
+      no_proxy: "localhost,127.0.0.1,host.docker.internal,proxy.local,litellm,lens,mail-server,brainsos-mail-server,brainsos-net-mail-server,.brainsos.local,*.brainsos.local,brainsos.local,.brainsos.internal,*.brainsos.internal,brainsos.internal"
       github_allowed_repos: []
 
     # Cross-Cutting: Observability & Evaluation
@@ -208,7 +211,7 @@ agents:
       enabled: true
       http_proxy: "http://brainsos-net-egress-proxy:8082"
       https_proxy: "http://brainsos-net-egress-proxy:8082"
-      no_proxy: "localhost,127.0.0.1,host.docker.internal,proxy.local,litellm,brainsos-litellm-db,brainsos-infra-litellm-db,mail-server,brainsos-mail-server,brainsos-net-mail-server,.brainsos.local,*.brainsos.local,brainsos.local,.brainsos.internal,*.brainsos.internal,brainsos.internal"
+      no_proxy: "localhost,127.0.0.1,host.docker.internal,proxy.local,litellm,lens,mail-server,brainsos-mail-server,brainsos-net-mail-server,.brainsos.local,*.brainsos.local,brainsos.local,.brainsos.internal,*.brainsos.internal,brainsos.internal"
 
     # Cross-Cutting: Observability & Evaluation
     observability:

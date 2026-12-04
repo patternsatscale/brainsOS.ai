@@ -12,6 +12,7 @@ from typing import Any
 class TaskStatus(str, Enum):
     """Lifecycle state of a queued task."""
 
+    # State machine: QUEUED -> PROCESSING -> COMPLETED | FAILED -> DEAD_LETTER.
     QUEUED = "queued"
     PROCESSING = "processing"
     COMPLETED = "completed"
@@ -31,6 +32,8 @@ class Task:
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     completed_at: float | None = None
+    # Lease fields (locked_at / locked_by) track which worker owns a PROCESSING task
+    # so crashed workers' locks can be reclaimed after lease_timeout_sec.
     locked_at: float | None = None
     locked_by: str | None = None
     retries: int = 0

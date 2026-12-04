@@ -41,7 +41,6 @@ ARCHIVE_DIR = os.path.join(APP_DIR, "archive")
 INFO_DIR = os.path.join(APP_DIR, "info")
 
 DEFAULT_PORT = 8088
-PORT = DEFAULT_PORT
 
 
 class CindyPreviewHandler(http.server.SimpleHTTPRequestHandler):

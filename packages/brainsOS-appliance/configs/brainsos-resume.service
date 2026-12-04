@@ -1,3 +1,5 @@
+# Runs after EC2 hibernation/suspend wakeups to re-sync dynamic IPs, reload
+# Caddy ingress certificates, and re-apply IMDS egress firewall rules.
 [Unit]
 Description=brainsOS Appliance Post-Hibernation / Resume IP & Environment Sync
 Documentation=https://brainsos.ai

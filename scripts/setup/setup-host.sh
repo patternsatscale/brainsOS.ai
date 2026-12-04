@@ -5,19 +5,39 @@
 # memory storage directories, and model seeding across macOS and Ubuntu/DGX OS.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline failures.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: standalone slice tests run setup-host.sh without scripts/lib/.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
+fi
 
 PULL_MODEL=false
 for arg in "$@"; do
@@ -27,20 +47,6 @@ for arg in "$@"; do
       ;;
   esac
 done
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-fi
 
 log_info "Initializing brainsOS host baseline from ${REPO_ROOT}..."
 
@@ -60,6 +66,8 @@ if command -v docker >/dev/null 2>&1; then
       if [ -z "${BRAINSOS_DOCKER_REEXEC:-}" ] && command -v sg >/dev/null 2>&1; then
         export BRAINSOS_DOCKER_REEXEC=1
         log_info "Refreshing active group permissions for 'docker' via sg..."
+        # Shell-escape each argument individually (@Q on Bash 4.4+, printf '%q ' on
+        # Bash 3.2) so `sg docker -c` never breaks on spaces or executes $(...) payloads.
         if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 4 ]; }; then
           _reexec_cmd="${0@Q}"
           for _arg in "$@"; do
@@ -99,14 +107,21 @@ is_gx10_hardware() {
   if [[ "${OS}" != "Linux" ]]; then
     return 1
   fi
-  # Detect ASUS Ascent GX10 via DMI product/vendor or NVIDIA DGX service
-  if [ -f /sys/class/dmi/id/product_name ] && grep -qi "GX10" /sys/class/dmi/id/product_name 2>/dev/null; then
-    return 0
+  if declare -F brainsos_is_gx10 >/dev/null 2>&1; then
+    brainsos_is_gx10
+    return $?
   fi
-  if [ -f /sys/class/dmi/id/sys_vendor ] && grep -qi "ASUS" /sys/class/dmi/id/sys_vendor 2>/dev/null && grep -qi "GX10" /sys/class/dmi/id/board_name 2>/dev/null; then
-    return 0
-  fi
-  if [ -d "/opt/nvidia/dgx-dashboard-service" ] || uname -r | grep -qi "nvidia"; then
+  local dmi_dir
+  for dmi_dir in /sys/class/dmi/id /sys/devices/virtual/dmi/id; do
+    if [ -f "${dmi_dir}/product_name" ] && grep -qi "GX10" "${dmi_dir}/product_name" 2>/dev/null; then
+      return 0
+    fi
+    if [ -f "${dmi_dir}/sys_vendor" ] && grep -qi "ASUS" "${dmi_dir}/sys_vendor" 2>/dev/null \
+      && [ -f "${dmi_dir}/board_name" ] && grep -qi "GX10" "${dmi_dir}/board_name" 2>/dev/null; then
+      return 0
+    fi
+  done
+  if [ -d "/opt/nvidia/dgx-dashboard-service" ] || uname -r 2>/dev/null | grep -qi "nvidia"; then
     return 0
   fi
   return 1
@@ -279,19 +294,42 @@ else
   log_info ".env file already exists (enforced chmod 600)."
 fi
 
-# Ensure INFERENCE_NUM_CTX is adaptively set in .env
+# Ensure INFERENCE_NUM_CTX is adaptively set in .env using env-upsert.sh (preserves symlinks and 0600 permissions).
 if [ -f .env ]; then
-  if grep -q '^INFERENCE_NUM_CTX=' .env; then
-    CURRENT_CTX=$(grep -E '^INFERENCE_NUM_CTX=' .env | cut -d '=' -f2-)
-    if [ "${CURRENT_CTX}" != "${DETECTED_CTX}" ]; then
-      sed -i.bak "s/^INFERENCE_NUM_CTX=.*/INFERENCE_NUM_CTX=${DETECTED_CTX}/" .env && rm -f .env.bak
-      log_success "Updated INFERENCE_NUM_CTX=${DETECTED_CTX} in .env for detected hardware."
+  CURRENT_CTX=$(grep -E '^INFERENCE_NUM_CTX=' .env 2>/dev/null | head -n1 | cut -d '=' -f2- | tr -d "\"'" || true)
+  if [ "${CURRENT_CTX}" != "${DETECTED_CTX}" ]; then
+    if [ -x "${REPO_ROOT}/scripts/control/env-upsert.sh" ]; then
+      "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${REPO_ROOT}/.env" \
+        --section "Inference Context Window (Tokens) - Hardware Adaptive" \
+        "INFERENCE_NUM_CTX=${DETECTED_CTX}" >/dev/null
+    else
+      python3 - "${REPO_ROOT}/.env" "${DETECTED_CTX}" << 'PYEOF'
+import os, sys, tempfile
+env_path = os.path.realpath(sys.argv[1])
+ctx_val = sys.argv[2]
+lines, updated = [], False
+with open(env_path, "r", encoding="utf-8") as fh:
+    for raw in fh:
+        if raw.startswith("INFERENCE_NUM_CTX="):
+            lines.append(f"INFERENCE_NUM_CTX={ctx_val}\n")
+            updated = True
+        else:
+            lines.append(raw)
+if not updated:
+    lines.append(f"\nINFERENCE_NUM_CTX={ctx_val}\n")
+fd, tmp = tempfile.mkstemp(prefix=".env.ctx.", dir=os.path.dirname(env_path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, env_path)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PYEOF
     fi
-  else
-    echo "" >> .env
-    echo "# Inference Context Window (Tokens) - Hardware Adaptive" >> .env
-    echo "INFERENCE_NUM_CTX=${DETECTED_CTX}" >> .env
-    log_success "Appended INFERENCE_NUM_CTX=${DETECTED_CTX} to .env"
+    log_success "Updated INFERENCE_NUM_CTX=${DETECTED_CTX} in .env for detected hardware."
   fi
 fi
 
@@ -303,19 +341,10 @@ if [ -f "${REPO_ROOT}/scripts/setup/setup-memories.sh" ]; then
   "${REPO_ROOT}/scripts/setup/setup-memories.sh"
 fi
 
-DATA_ROOT=$(grep -E '^BRAINSOS_DATA_DIR=' .env 2>/dev/null | head -n1 | cut -d '=' -f2- || echo "./data")
+DATA_ROOT=$(grep -E '^BRAINSOS_DATA_DIR=' .env 2>/dev/null | head -n1 | cut -d '=' -f2- | tr -d "\"'" || echo "./data")
 DATA_ROOT="${DATA_ROOT:-./data}"
 if [[ "$DATA_ROOT" != /* ]]; then
   DATA_ROOT="${REPO_ROOT}/${DATA_ROOT#./}"
-fi
-
-DATA_DIR=$(grep -E '^BRAINSOS_AGENTS_DIR=' .env 2>/dev/null | head -n1 | cut -d '=' -f2- || echo "${DATA_ROOT}/agents")
-DATA_DIR="${DATA_DIR:-${DATA_ROOT}/agents}"
-
-if [[ "$DATA_DIR" != /* ]]; then
-  TARGET_MEMORIES_DIR="${REPO_ROOT}/${DATA_DIR#./}"
-else
-  TARGET_MEMORIES_DIR="${DATA_DIR}"
 fi
 
 mkdir -p "${DATA_ROOT}/agents"
@@ -324,8 +353,8 @@ mkdir -p "${DATA_ROOT}/control_plane"
 mkdir -p "${DATA_ROOT}/comms"
 mkdir -p "${DATA_ROOT}/telemetry"
 
-# LiteLLM Dedicated Control Plane Database Storage (isolated from memories)
-DB_DATA_DIR=$(grep -E '^LITELLM_DB_DATA_DIR=' .env 2>/dev/null | cut -d '=' -f2- || echo "${DATA_ROOT}/control_plane/litellm_db")
+# LiteLLM Dedicated Control Plane Database Storage (isolated from memories per Rule 6)
+DB_DATA_DIR=$(grep -E '^LITELLM_DB_DATA_DIR=' .env 2>/dev/null | cut -d '=' -f2- | tr -d "\"'" || echo "${DATA_ROOT}/control_plane/litellm_db")
 DB_DATA_DIR="${DB_DATA_DIR:-${DATA_ROOT}/control_plane/litellm_db}"
 
 if [[ "$DB_DATA_DIR" != /* ]]; then
@@ -346,8 +375,8 @@ else
   chmod -R 700 "${TARGET_DB_DIR}" 2>/dev/null || true
 fi
 
-# Hermes Agent Runtime Workspace Storage (tools, caches, packages, isolated from memories)
-WORKSPACE_DIR=$(grep -E '^BRAINSOS_AGENT_WORKSPACES_DIR=' .env 2>/dev/null | head -n1 | cut -d '=' -f2- || echo "${DATA_ROOT}/agent_workspaces")
+# Hermes Agent Runtime Workspace Storage (tools, caches, packages, isolated from memories per Rule 1)
+WORKSPACE_DIR=$(grep -E '^BRAINSOS_AGENT_WORKSPACES_DIR=' .env 2>/dev/null | head -n1 | cut -d '=' -f2- | tr -d "\"'" || echo "${DATA_ROOT}/agent_workspaces")
 WORKSPACE_DIR="${WORKSPACE_DIR:-${DATA_ROOT}/agent_workspaces}"
 
 if [[ "$WORKSPACE_DIR" != /* ]]; then
@@ -436,7 +465,7 @@ fi
 
 # Wait briefly for containers to become ready
 log_info "Awaiting service readiness..."
-for i in {1..30}; do
+for _ in {1..30}; do
   if curl -s "http://127.0.0.1:80" >/dev/null 2>&1 && curl -s "http://127.0.0.1:8642/health" >/dev/null 2>&1; then
     break
   fi

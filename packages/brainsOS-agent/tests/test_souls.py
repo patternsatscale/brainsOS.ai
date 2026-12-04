@@ -93,6 +93,17 @@ def test_missing_soul_raises_soul_not_found_error(souls_env):
     )
 
 
+def test_missing_dot_namespaced_subagent_soul_raises_soul_not_found_error(souls_env):
+    """Verify missing dot-namespaced sub-agent soul raises SoulNotFoundError (not UnboundLocalError)."""
+    root = souls_env["root"]
+    with pytest.raises(SoulNotFoundError) as exc_info:
+        get_soul_path("bawtford.nonexistent_subagent", base_dir=root)
+
+    msg = str(exc_info.value)
+    assert "Soul 'bawtford.nonexistent_subagent' could not be resolved in /data/souls/ or config/default_souls/" in msg
+    assert "subagents" in msg
+
+
 def test_environment_variable_path_overrides(tmp_path: Path):
     """Verify BRAINSOS_SOULS_DIR and BRAINSOS_DEFAULT_SOULS_DIR environment variable overrides."""
     custom_data = tmp_path / "custom_data_souls"

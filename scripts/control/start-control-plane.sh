@@ -4,53 +4,65 @@
 # Manages the host inference engine (Ollama) and AI proxy gateway (LiteLLM)
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
 
-# Load environment variables
+# Load environment variables (set -a exports keys to child daemons/containers).
 if [ -f .env ]; then
   set -a
   . ./.env
   set +a
+  _env_updates=()
   if [ -z "${SYSTEM_API_TOKEN:-}" ]; then
     SYSTEM_API_TOKEN="$(openssl rand -hex 16 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(16))')"
     export SYSTEM_API_TOKEN
-    if grep -q "^SYSTEM_API_TOKEN=" .env; then
-      sed -i.bak "s|^SYSTEM_API_TOKEN=.*|SYSTEM_API_TOKEN=${SYSTEM_API_TOKEN}|" .env && rm -f .env.bak
-    else
-      echo "SYSTEM_API_TOKEN=${SYSTEM_API_TOKEN}" >> .env
-    fi
+    _env_updates+=("SYSTEM_API_TOKEN=${SYSTEM_API_TOKEN}")
   fi
   if ! grep -q "^BRAINSOS_UNIT_NAME=" .env; then
-    echo 'BRAINSOS_UNIT_NAME="Enterprise Agent Box"' >> .env
+    _env_updates+=("BRAINSOS_UNIT_NAME=Enterprise Agent Box")
     export BRAINSOS_UNIT_NAME="Enterprise Agent Box"
+  fi
+  if [ "${#_env_updates[@]}" -gt 0 ]; then
+    # Update .env atomically via env-upsert.sh so symlinks and 0600 permissions stay intact.
+    if [ -x "${REPO_ROOT}/scripts/control/env-upsert.sh" ]; then
+      "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${REPO_ROOT}/.env" "${_env_updates[@]}" >/dev/null
+    else
+      for _kv in "${_env_updates[@]}"; do
+        echo "${_kv}" >> .env
+      done
+    fi
   fi
 fi
 
@@ -164,13 +176,21 @@ is_gx10_hardware() {
   if [[ "$(uname -s)" != "Linux" ]]; then
     return 1
   fi
-  if [ -f /sys/class/dmi/id/product_name ] && grep -qi "GX10" /sys/class/dmi/id/product_name 2>/dev/null; then
-    return 0
+  if declare -F brainsos_is_gx10 >/dev/null 2>&1; then
+    brainsos_is_gx10
+    return $?
   fi
-  if [ -f /sys/class/dmi/id/sys_vendor ] && grep -qi "ASUS" /sys/class/dmi/id/sys_vendor 2>/dev/null && grep -qi "GX10" /sys/class/dmi/id/board_name 2>/dev/null; then
-    return 0
-  fi
-  if [ -d "/opt/nvidia/dgx-dashboard-service" ] || uname -r | grep -qi "nvidia"; then
+  local dmi_dir
+  for dmi_dir in /sys/class/dmi/id /sys/devices/virtual/dmi/id; do
+    if [ -f "${dmi_dir}/product_name" ] && grep -qi "GX10" "${dmi_dir}/product_name" 2>/dev/null; then
+      return 0
+    fi
+    if [ -f "${dmi_dir}/sys_vendor" ] && grep -qi "ASUS" "${dmi_dir}/sys_vendor" 2>/dev/null \
+      && [ -f "${dmi_dir}/board_name" ] && grep -qi "GX10" "${dmi_dir}/board_name" 2>/dev/null; then
+      return 0
+    fi
+  done
+  if [ -d "/opt/nvidia/dgx-dashboard-service" ] || uname -r 2>/dev/null | grep -qi "nvidia"; then
     return 0
   fi
   return 1
@@ -201,8 +221,9 @@ start_system_api() {
     return 0
   fi
 
+  # [b] bracket prevents pgrep -f from matching its own pattern string.
   local stale_pids
-  stale_pids="$(pgrep -f "brainsos_telemetry.system" 2>/dev/null || true)"
+  stale_pids="$(pgrep -f "[b]rainsos_telemetry.system" 2>/dev/null || true)"
   if [ -n "${stale_pids}" ]; then
     for p in ${stale_pids}; do
       kill "${p}" 2>/dev/null || true
@@ -222,6 +243,8 @@ start_system_api() {
     fi
   fi
 
+  # setsid + nohup + disown + </dev/null detaches the background daemon from our
+  # controlling TTY and session so it survives terminal/subshell exits cleanly.
   log_info "Starting Host System Management & Telemetry API (${sys_api_host}:${BRAINSOS_SYSTEM_API_PORT})..."
   BRAINSOS_SYSTEM_API_HOST="${sys_api_host}" \
   BRAINSOS_SYSTEM_API_PORT="${BRAINSOS_SYSTEM_API_PORT}" \
@@ -233,7 +256,7 @@ start_system_api() {
   echo "${sys_api_pid}" > "${SYSTEM_API_PID_FILE}"
 
   local ready=false
-  for i in {1..30}; do
+  for _ in {1..30}; do
     if curl -s "http://${sys_api_host}:${BRAINSOS_SYSTEM_API_PORT}/health" >/dev/null 2>&1 || curl -s "http://127.0.0.1:${BRAINSOS_SYSTEM_API_PORT}/health" >/dev/null 2>&1; then
       ready=true
       break
@@ -244,6 +267,7 @@ start_system_api() {
     log_success "Host System API started (PID: ${sys_api_pid}, http://${sys_api_host}:${BRAINSOS_SYSTEM_API_PORT})."
   else
     log_warn "Host System API launched (PID: ${sys_api_pid}), health endpoint still initializing."
+    [ -f "${LOG_DIR}/system_api.log" ] && tail -n 20 "${LOG_DIR}/system_api.log" >&2 || true
   fi
 }
 
@@ -254,7 +278,7 @@ stop_system_api() {
   fi
 
   local pids
-  pids=$(pgrep -f "brainsos_telemetry.system" 2>/dev/null || true)
+  pids=$(pgrep -f "[b]rainsos_telemetry.system" 2>/dev/null || true)
   if [ -f "${SYSTEM_API_PID_FILE}" ]; then
     local fpid
     fpid=$(cat "${SYSTEM_API_PID_FILE}" 2>/dev/null || true)
@@ -268,7 +292,7 @@ stop_system_api() {
       kill "${p}" 2>/dev/null || true
     done
     sleep 0.5
-    for p in $(pgrep -f "brainsos_telemetry.system" 2>/dev/null || true); do
+    for p in $(pgrep -f "[b]rainsos_telemetry.system" 2>/dev/null || true); do
       kill -9 "${p}" 2>/dev/null || true
     done
     log_success "Host System API stopped."
@@ -285,7 +309,7 @@ status_system_api() {
   if [ -f "${SYSTEM_API_PID_FILE}" ] && kill -0 "$(cat "${SYSTEM_API_PID_FILE}" 2>/dev/null)" 2>/dev/null; then
     pid="$(cat "${SYSTEM_API_PID_FILE}")"
   else
-    pid="$(pgrep -f "brainsos_telemetry.system" | head -n 1 || true)"
+    pid="$(pgrep -f "[b]rainsos_telemetry.system" 2>/dev/null | head -n 1 || true)"
     [ -n "${pid}" ] && echo "${pid}" > "${SYSTEM_API_PID_FILE}"
   fi
 
@@ -352,7 +376,8 @@ stop_services() {
   fi
 
   # Stop Unified Queue Worker if running
-  WORKER_PIDS=$(pgrep -f "brainsos_agent.worker" 2>/dev/null || true)
+  # Bracketed regex ([b]..., [s]...) prevents `pgrep -f` from matching its own subshell command string.
+  WORKER_PIDS=$(pgrep -f "[b]rainsos_agent.worker" 2>/dev/null || true)
   if [ -f "${QUEUE_WORKER_PID_FILE}" ]; then
     PID=$(cat "${QUEUE_WORKER_PID_FILE}" 2>/dev/null || true)
     if [ -n "${PID}" ]; then
@@ -367,12 +392,12 @@ stop_services() {
     for p in ${WORKER_PIDS}; do
       kill "${p}" 2>/dev/null || true
     done
-    for i in {1..10}; do
-      STILL_RUNNING=$(pgrep -f "brainsos_agent.worker" 2>/dev/null || true)
+    for _ in {1..10}; do
+      STILL_RUNNING=$(pgrep -f "[b]rainsos_agent.worker" 2>/dev/null || true)
       [ -z "${STILL_RUNNING}" ] && break
       sleep 0.2
     done
-    for p in $(pgrep -f "brainsos_agent.worker" 2>/dev/null || true); do
+    for p in $(pgrep -f "[b]rainsos_agent.worker" 2>/dev/null || true); do
       kill -9 "${p}" 2>/dev/null || true
     done
     log_success "Unified Queue Worker stopped."
@@ -411,7 +436,7 @@ stop_services() {
     fi
     rm -f "${OLLAMA_BRIDGE_PID_FILE}"
   fi
-  for p in $(pgrep -f "socat TCP4*-LISTEN:11434," 2>/dev/null || true); do
+  for p in $(pgrep -f "[s]ocat TCP4*-LISTEN:11434," 2>/dev/null || true); do
     kill "${p}" 2>/dev/null || true
   done
 
@@ -420,7 +445,7 @@ stop_services() {
     if kill -0 "${PID}" 2>/dev/null; then
       log_info "Stopping host Ollama (PID: ${PID})..."
       kill "${PID}" || true
-      for i in {1..20}; do
+      for _ in {1..20}; do
         if ! kill -0 "${PID}" 2>/dev/null; then
           break
         fi
@@ -503,7 +528,7 @@ status_services() {
   if [ -f "${QUEUE_WORKER_PID_FILE}" ] && kill -0 "$(cat "${QUEUE_WORKER_PID_FILE}")" 2>/dev/null; then
     WORKER_PID="$(cat "${QUEUE_WORKER_PID_FILE}")"
   else
-    WORKER_PID="$(pgrep -f "brainsos_agent.worker" | head -n 1 || true)"
+    WORKER_PID="$(pgrep -f "[b]rainsos_agent.worker" | head -n 1 || true)"
     if [ -n "${WORKER_PID}" ]; then
       echo "${WORKER_PID}" > "${QUEUE_WORKER_PID_FILE}"
     fi
@@ -550,7 +575,7 @@ start_services() {
     
     # Wait for Ollama
     READY=false
-    for i in {1..30}; do
+    for _ in {1..30}; do
       if curl -s "http://127.0.0.1:11434/api/tags" >/dev/null 2>&1; then
         READY=true
         break
@@ -560,6 +585,7 @@ start_services() {
 
     if [ "${READY}" != true ]; then
       log_error "Failed to start Ollama on http://127.0.0.1:11434."
+      [ -f "${PID_DIR}/ollama.log" ] && tail -n 20 "${PID_DIR}/ollama.log" >&2 || true
       exit 1
     fi
     log_success "Host Ollama started (PID: ${OLLAMA_PID})."
@@ -579,7 +605,7 @@ start_services() {
     docker compose up -d litellm-db
     
     DB_READY=false
-    for i in {1..30}; do
+    for _ in {1..30}; do
       if check_db_ready; then
         DB_READY=true
         break
@@ -589,6 +615,7 @@ start_services() {
 
     if [ "${DB_READY}" != true ]; then
       log_error "Failed to start LiteLLM PostgreSQL database container (brainsos-control-litellm-db)."
+      docker compose logs --tail 20 litellm-db >&2 || true
       exit 1
     fi
     log_success "LiteLLM PostgreSQL database started and responding."
@@ -613,7 +640,7 @@ start_services() {
     docker compose up -d litellm
 
     READY=false
-    for i in $(seq 1 90); do
+    for _ in $(seq 1 90); do
       if check_litellm_ready; then
         READY=true
         break
@@ -634,7 +661,7 @@ start_services() {
     OLLAMA_GW_IP="$(docker exec brainsos-control-litellm awk '$2 == "host.docker.internal" {print $1; exit}' /etc/hosts 2>/dev/null || true)"
     if [ -n "${OLLAMA_GW_IP}" ] && [ "${OLLAMA_GW_IP}" != "127.0.0.1" ]; then
       if ! curl -s --connect-timeout 1 "http://${OLLAMA_GW_IP}:11434/api/tags" >/dev/null 2>&1; then
-        for p in $(pgrep -f "socat TCP4*-LISTEN:11434," 2>/dev/null || true); do kill "${p}" 2>/dev/null || true; done
+        for p in $(pgrep -f "[s]ocat TCP4*-LISTEN:11434," 2>/dev/null || true); do kill "${p}" 2>/dev/null || true; done
         RANGE_OPT=",range=${OLLAMA_GW_IP%.*}.0/24"
         nohup ${SETSID_CMD} socat "TCP4-LISTEN:11434,fork,reuseaddr,bind=${OLLAMA_GW_IP}${RANGE_OPT}" "TCP4:127.0.0.1:11434" \
           </dev/null >"${PID_DIR}/ollama_bridge.log" 2>&1 &
@@ -657,37 +684,63 @@ start_services() {
       local litellm_url
       litellm_url="$(get_litellm_url)"
 
+      local py_bin="${VENV_PYTHON:-python3}"
+      local encoded_key
+      encoded_key=$("${py_bin}" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${key}")
+
       local key_info
-      key_info=$(curl -s -X GET "${litellm_url}/key/info?key=${key}" \
+      key_info=$(curl -s -X GET "${litellm_url}/key/info?key=${encoded_key}" \
         -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" || echo "")
 
-      if echo "${key_info}" | grep -q "\"key_alias\"[[:space:]]*:[[:space:]]*\"${alias}\"" && ! echo "${key_info}" | grep -q "\"status\"[[:space:]]*:[[:space:]]*\"deleted\""; then
+      # Parse JSON structurally instead of grep regex so special chars or nested status keys never mis-match.
+      if [ -n "${key_info}" ] && "${py_bin}" -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+info = data.get("info") if isinstance(data, dict) and isinstance(data.get("info"), dict) else data
+ok = isinstance(info, dict) and info.get("key_alias") == sys.argv[2] and info.get("status") != "deleted"
+sys.exit(0 if ok else 1)
+' "${key_info}" "${alias}"; then
         log_info "LiteLLM virtual key '${alias}' is already active and verified."
         return 0
       fi
 
       # If an older key exists under this alias (or legacy brainsos-operator / */editor/), delete it first to satisfy unique key alias constraint
-      local del_aliases="[\"${alias}\"]"
-      if [ "${alias}" = "brainsOs.console" ] || [[ "${alias}" == *"/editor/"* ]]; then
-        del_aliases="[\"${alias}\", \"brainsOS.console\", \"brainsos-operator\", \"${BRAINSOS_DOMAIN:-local.brainsos.ai}/editor/\", \"local.brainsos.ai/editor/\"]"
-      fi
+      local del_keys_payload
+      del_keys_payload=$("${py_bin}" -c 'import json, sys; print(json.dumps({"keys": [sys.argv[1]]}))' "${key}")
+      local del_aliases_payload
+      del_aliases_payload=$("${py_bin}" -c '
+import json, sys
+alias, domain = sys.argv[1], sys.argv[2]
+aliases = [alias]
+if alias == "brainsOs.console" or "/editor/" in alias:
+    aliases.extend(["brainsOS.console", "brainsos-operator", f"{domain}/editor/", "local.brainsos.ai/editor/"])
+print(json.dumps({"key_aliases": aliases}))
+' "${alias}" "${BRAINSOS_DOMAIN:-local.brainsos.ai}")
+
       curl -s -o /dev/null -X POST "${litellm_url}/key/delete" \
         -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
         -H "Content-Type: application/json" \
-        -d "{\"keys\": [\"${key}\"]}" || true
+        -d "${del_keys_payload}" || true
       curl -s -o /dev/null -X POST "${litellm_url}/key/delete" \
         -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
         -H "Content-Type: application/json" \
-        -d "{\"key_aliases\": ${del_aliases}}" || true
+        -d "${del_aliases_payload}" || true
 
       log_info "Registering LiteLLM virtual key '${alias}' in database..."
       local key_owner="${BRAINSOS_SUPERUSER_USERNAME:-admin}"
       local payload
-      if [ -n "${budget}" ]; then
-        payload="{\"key\": \"${key}\", \"key_alias\": \"${alias}\", \"user_id\": \"${key_owner}\", \"max_budget\": ${budget}, \"models\": []}"
-      else
-        payload="{\"key\": \"${key}\", \"key_alias\": \"${alias}\", \"user_id\": \"${key_owner}\", \"models\": []}"
-      fi
+      payload=$("${py_bin}" -c '
+import json, sys
+k, alias, owner, budget = sys.argv[1:5]
+body = {"key": k, "key_alias": alias, "user_id": owner, "models": []}
+if budget:
+    body["max_budget"] = float(budget)
+print(json.dumps(body))
+' "${key}" "${alias}" "${key_owner}" "${budget}")
+
       local res
       res=$(curl -s -w "\nHTTP_STATUS:%{http_code}" \
         -X POST "${litellm_url}/key/generate" \
@@ -740,7 +793,7 @@ start_services() {
     CURRENT_WORKER_PID="$(cat "${QUEUE_WORKER_PID_FILE}")"
   fi
 
-  ALL_WORKER_PIDS="$(pgrep -f "brainsos_agent.worker" 2>/dev/null || true)"
+  ALL_WORKER_PIDS="$(pgrep -f "[b]rainsos_agent.worker" 2>/dev/null || true)"
 
   if [ -n "${CURRENT_WORKER_PID}" ] && [ "${ALL_WORKER_PIDS}" = "${CURRENT_WORKER_PID}" ] && { curl -s "http://${mail_ingress_host}:${BRAINSOS_INGRESS_PORT}/health/liveness" >/dev/null 2>&1 || curl -s "http://127.0.0.1:${BRAINSOS_INGRESS_PORT}/health/liveness" >/dev/null 2>&1; }; then
     log_info "Unified Queue Worker is already running and healthy (PID: ${CURRENT_WORKER_PID}, http://${mail_ingress_host}:${BRAINSOS_INGRESS_PORT})."
@@ -772,14 +825,14 @@ start_services() {
     BRAINSOS_INGRESS_PORT="${BRAINSOS_INGRESS_PORT}" \
     BRAINSOS_QUEUE_LOCK_FILE="${QUEUE_WORKER_LOCK_FILE}" \
     PYTHONPATH="${REPO_ROOT}/packages/brainsOS-mail:${REPO_ROOT}/packages/brainsOS-queue:${REPO_ROOT}/packages/brainsOS-agent:${REPO_ROOT}/packages/brainsOS-telemetry:${PYTHONPATH:-}" \
-    nohup ${SETSID_CMD} .venv/bin/python -m brainsos_agent.worker </dev/null >"${PID_DIR}/queue_worker.log" 2>&1 &
+    nohup ${SETSID_CMD} "${VENV_PYTHON}" -m brainsos_agent.worker </dev/null >"${PID_DIR}/queue_worker.log" 2>&1 &
     QUEUE_WORKER_PID=$!
     disown "${QUEUE_WORKER_PID}" 2>/dev/null || true
     echo "${QUEUE_WORKER_PID}" > "${QUEUE_WORKER_PID_FILE}"
 
     # Wait for Ingress HTTP readiness
     READY=false
-    for i in {1..30}; do
+    for _ in {1..30}; do
       if curl -s "http://${mail_ingress_host}:${BRAINSOS_INGRESS_PORT}/health/liveness" >/dev/null 2>&1 || curl -s "http://127.0.0.1:${BRAINSOS_INGRESS_PORT}/health/liveness" >/dev/null 2>&1; then
         READY=true
         break
@@ -790,11 +843,12 @@ start_services() {
       log_success "Unified Queue Worker & Mail Ingress started (PID: ${QUEUE_WORKER_PID}, http://${mail_ingress_host}:${BRAINSOS_INGRESS_PORT})."
     else
       log_warn "Queue Worker started (PID: ${QUEUE_WORKER_PID}), ingress endpoint still pending."
+      [ -f "${PID_DIR}/queue_worker.log" ] && tail -n 20 "${PID_DIR}/queue_worker.log" >&2 || true
     fi
   fi
 
 
-  # 5. Start DGX Telemetry Reverse Proxy Bridge (ASUS GX10 appliance profile only)
+  # 6b. Start DGX Telemetry Reverse Proxy Bridge (ASUS GX10 appliance profile only)
   if is_gx10_hardware && curl -s "http://127.0.0.1:11000" >/dev/null 2>&1; then
     BRIDGE_BIND="${DGX_BRIDGE_BIND:-$(get_docker_gateway)}"
     if curl -s "http://${BRIDGE_BIND}:${DGX_BRIDGE_PORT}" >/dev/null 2>&1; then

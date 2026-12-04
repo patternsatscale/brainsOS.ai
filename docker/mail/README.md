@@ -31,10 +31,10 @@ brainsOS deploys a private, ultra-lightweight email system engineered specifical
 │  └────────┬────────┘    └────────┬────────┘    └────────┬────────┘    └──────┬──────┘  │
 └───────────┼──────────────────────┼──────────────────────┼────────────────────┼─────────┘
             │                      │                      │                    │
-            │ (Internal SMTP :25 / IMAP :143 via Docker network: brainsos-internal)    │
+            │ (Internal SMTP :25 / IMAP :143 via Docker network: brainsos-internal-net)│
             ▼                      ▼                      ▼                    ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        MAIL SERVER CONTAINER (brainsos-net-mail-server)                │
+│                        MAIL SERVER CONTAINER (brainsos-app-mail-server)                │
 │                                                                                        │
 │  ┌─────────────────────────────────────────┐  ┌─────────────────────────────────────┐  │
 │  │ Postfix 3.9 (MTA)                       │  │ Dovecot 2.3 (MDA & IMAP)            │  │
@@ -60,16 +60,16 @@ brainsOS deploys a private, ultra-lightweight email system engineered specifical
                                           │
                                           ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                   GROUPWARE CONTAINER: SOGo (brainsos-net-sogo)                        │
+│                   GROUPWARE CONTAINER: SOGo (brainsos-app-sogo)                        │
 │                                                                                        │
 │  - IMAP Client: Accesses admin@brainsos.local + shared Agent Fleet namespaces          │
 │  - CalDAV / CardDAV: Multi-agent calendar scheduling & task orchestration              │
-│  - Dedicated Isolated DB: brainsos-sogo-db (PostgreSQL 16, Rule 6 strictly enforced)  │
+│  - Dedicated Isolated DB: brainsos-app-sogo-db (PostgreSQL 16, Rule 6 enforced)        │
 └─────────────────────────────────────────┬──────────────────────────────────────────────┘
                                           │
                                           ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                       INGRESS REVERSE PROXY (brainsos-net-caddy)                       │
+│                       INGRESS REVERSE PROXY (brainsos-ingress-caddy)                   │
 │                                                                                        │
 │  - Virtual Hosts: mail.localhost, mail.brainsos.local -> sogo:20000 (/ -> /SOGo)       │
 └────────────────────────────────────────────────────────────────────────────────────────┘
@@ -82,13 +82,13 @@ brainsOS deploys a private, ultra-lightweight email system engineered specifical
 ### A. Postfix 3.9 (MTA)
 Rather than deploying heavyweight enterprise mail servers (which routinely consume 500 MB to 1 GB+ RAM due to embedded anti-spam scanners, anti-virus daemons, and bloated database engines), brainsOS combines **Alpine Postfix** and **Dovecot** in a single, unprivileged container:
 * **Port Bindings**:
-  * `25` (Standard SMTP): Open to the internal Docker network (`brainsos-internal`) for local container dispatch.
+  * `25` (Standard SMTP): Open to the internal Docker network (`brainsos-internal-net`) and isolated mail backend network (`brainsos-mail-net`) for local container dispatch.
   * `587` (Submission): Authenticated submission via Dovecot SASL.
 * **Modern Storage**: Configured with **LMDB** (`virtual_mailbox_maps = lmdb:/etc/mail-brainsos/vmailbox`), completely avoiding deprecated Berkeley DB hash dependencies on modern Alpine distributions.
 * **Handoff**: Directly hands off incoming messages to Dovecot LMTP on `127.0.0.1:24`.
 
 ### B. Dovecot 2.3 (MDA & IMAP)
-* **Authentication**: File-based passdb (`/etc/mail-brainsos/users`) with encrypted or plaintext schemes—requiring zero external database dependencies.
+* **Authentication**: File-based passdb (`/etc/mail-brainsos/users`) using hashed password schemes (`BLF-CRYPT` / `SHA512-CRYPT`) plus IP-pinned SOGo proxy auth—requiring zero external database dependencies.
 * **Storage Engine**: Native `Maildir` layout with mmap indexing (`dovecot.index`), ensuring instant header parsing and thread search without persistent SQL indexing.
 * **Shared Namespaces**: Exposes `Agent Fleet/<agent>/` to the administrator mailbox.
 * **Extension Hook**: Script `/usr/lib/dovecot/sieve-pipe/agent-webhook.sh` spools incoming RFC 822 emails to disk (`/var/spool/brainsos/inbound/`) and streams them to the control plane ingress endpoint (`${BRAINSOS_INGRESS_URL}`) in <200ms.
@@ -96,7 +96,7 @@ Rather than deploying heavyweight enterprise mail servers (which routinely consu
 ### C. SOGo Groupware
 * **Role**: Modern, web-based groupware cockpit for operator oversight, CalDAV task planning, and email communications.
 * **Image**: Built natively on ARM64 packaging SOGo 5.8.0, local memcached, and PostgreSQL driver.
-* **Database Isolation (Rule 6)**: SOGo persistence is hosted exclusively in `brainsos-sogo-db` (`postgres:16-alpine`), completely isolated from `brainsos-infra-litellm-db`.
+* **Database Isolation (Rule 6)**: SOGo persistence is hosted exclusively in `brainsos-app-sogo-db` (alias `brainsos-sogo-db`, `postgres:16-alpine`), completely isolated from `brainsos-control-litellm-db` (legacy alias `brainsos-infra-litellm-db`).
 * **Pre-Seeded Profiles**: Automatically configured with domain settings for `brainsos.local` (IMAP: `mail-server:143`, SMTP: `mail-server:25`, STARTTLS disabled internally).
 * **Private Cockpit**: Mapped via Caddy reverse proxy on `mail.localhost` and `mail.brainsos.local`.
 
@@ -106,7 +106,7 @@ Rather than deploying heavyweight enterprise mail servers (which routinely consu
 
 ### How the Shared Namespace Works
 
-Dovecot is configured with two distinct namespaces in [`dovecot/dovecot.conf`](file:///docker/mail/dovecot/dovecot.conf):
+Dovecot is configured with two distinct namespaces in [`dovecot/dovecot.conf`](dovecot/dovecot.conf):
 
 ```dovecot
 # 1. Personal Namespace: authenticated user's private mailbox
@@ -190,7 +190,7 @@ brainsOS is designed to operate on edge appliances with unified memory architect
 
 | Component | Container Name | Runtime Engine | Idle RAM | Architecture |
 |---|---|---|---|---|
-| **Mail Server** | `brainsos-net-mail-server` | Alpine 3.20 (Postfix + Dovecot C daemons) | **~11.5 MiB** | Native ARM64 |
+| **Mail Server** | `brainsos-app-mail-server` *(alias `brainsos-net-mail-server`)* | Alpine 3.20 (Postfix + Dovecot C daemons) | **~11.5 MiB** | Native ARM64 |
 | **Combined Stack** | Postfix + Dovecot + SOGo | Complete Email & Groupware Subsystem | **~85 MiB** | **PASSED (< 100 MB target)** |
 
 ---
@@ -223,14 +223,14 @@ data/comms/email/
 ```
 
 ### Architectural Guarantees:
-* **Memory Plane Purity (Rule 1)**: Absolutely zero mail files, SQLite databases, or runtime caches are stored in `/memories` (`./data/agent_memories`). The memory plane remains 100% human-auditable Open Knowledge Format (OKF) Markdown notes.
+* **Memory Plane Purity (Rule 1)**: Absolutely zero mail files, SQLite databases, or runtime caches are stored in `/memories` (`data/agents/<id>/memories`, legacy `./data/agent_memories`). The memory plane remains 100% human-auditable Open Knowledge Format (OKF) Markdown notes.
 * **Git Cleanliness**: `data/comms/*` is ignored in `.gitignore`, preventing private messages and credentials from ever being committed to Git.
 
 ---
 
 ## 6. Standalone Python Agent Client (`packages/brainsOS-mail`)
 
-Agent containers interact with the mail server via the zero-dependency Python package located at [`packages/brainsOS-mail/`](file:///packages/brainsOS-mail/):
+Agent containers interact with the mail server via the zero-dependency Python package located at [`packages/brainsOS-mail/`](../../packages/brainsOS-mail/):
 
 ```python
 from brainsos_mail import BrainsOSMailClient
@@ -288,7 +288,7 @@ docker compose logs -f mail-server
 ./scripts/verify/verify-mail.sh
 
 # 6. Execute Python mail client unit tests
-PYTHONPATH=packages/brainsOS-mail python3 -m unittest discover packages/brainsOS-mail/tests
+.venv/bin/pytest packages/brainsOS-mail/tests
 ```
 
 ### Inspecting Mailboxes & ACLs with `doveadm`
@@ -342,12 +342,12 @@ To prevent LLM split-brain, context runaway, and accidental auto-reply feedback 
    - `agent-webhook.sh` writes a zero-loss disk copy of the raw RFC 822 stream to `/var/spool/brainsos/inbound/$(date +%s%N).eml` and streams the payload via HTTP POST to the control plane ingress endpoint (`http://control-plane:8000/api/v1/mail/inbound`) with a 3s timeout.
    - Sieve execution returns in `<200ms`, preventing LMTP delivery timeouts while preserving local Maildir delivery and decoupling agent inference from mail transport.
 3. **Explicit Tool Actions (Pull & Send)**:
-   - The agent actively inspects and processes emails using the `brainsos-mail` toolset:
-     - `search_emails(query=..., subject=..., from_addr=..., unread_only=...)`: Queries the IMAP server for matching messages.
-     - `read_email(seq_num=..., message_id=...)`: Reads full email body and parses threading metadata (`in_reply_to`, `references`).
-     - `send_email(to=..., subject=..., body=..., in_reply_to=..., references=...)`: Sends emails via Postfix SMTP.
+   - The agent actively inspects and processes emails using the `brainsos-mcp` mail tools (`packages/brainsOS-mcp/brainsos_mcp/modules/mail.py`), backed by `BrainsOSMailClient` (`packages/brainsOS-mail/brainsos_mail/client.py`):
+     - `read_email(query_or_id="", folder="INBOX")`: Performs a 3-step lookup (exact `Message-ID` match → IMAP search fallback → latest message in `folder`) and returns parsed body plus threading metadata (`in_reply_to`, `references`).
+     - `send_email(to, subject, body, reply_to_id="")`: Composes and dispatches an RFC-compliant email via `BrainsOSMailClient.send_mail(...)` (internal domains via Postfix SMTP; external domains via Amazon SES with optional SMTP fallback) and sets `In-Reply-To` / `References` when `reply_to_id` is supplied.
+   - Underlying Python library methods on `BrainsOSMailClient`: `send_mail(...)`, `fetch_messages(...)`, `get_unread_messages(...)`, `search_messages(...)`, `read_message(...)`, and `list_folders()`.
 4. **Strict Sender Verification**:
-   - Every agent is strictly locked to its assigned identity (`{agent_id}@brainsos.local`). Any attempt to spoof another sender address is immediately rejected with an error before contacting SMTP.
+   - Every agent is strictly locked to its assigned identity (`{agent_id}@brainsos.local`): MCP `send_email` exposes no `from_addr` override (binding to `AGENT_MAIL_USER`), and Postfix enforces `smtpd_sender_login_maps` (`reject_sender_login_mismatch`) to reject spoofed senders on SMTP submission.
 
 ### Automated Verification
 

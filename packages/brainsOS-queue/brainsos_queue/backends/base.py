@@ -48,6 +48,9 @@ class QueueBackend(ABC):
         Default implementation is a no-op for backends without lease semantics.
         """
 
+    def notify(self, queue_name: str) -> None:  # noqa: B027 - optional hook
+        """Wake workers waiting on queue_name (no-op for backends without event wakeups)."""
+
     @abstractmethod
     async def get_task(self, task_id: str) -> Task | None:
         """Retrieve task by its unique ID."""

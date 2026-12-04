@@ -6,31 +6,26 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+fi
+if [ ! -f "${REPO_ROOT}/config/default_settings/agents.yaml" ] && [ ! -d "${REPO_ROOT}/.git" ]; then
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 cd "${REPO_ROOT}"
@@ -86,7 +81,7 @@ mkdir -p "${ARCHIVE_DIR}"
 # 1. Verify / Restore 2024 Genesis Archive
 # ------------------------------------------------------------------------------
 GENESIS_DIR="${ARCHIVE_DIR}/2024-genesis"
-GENESIS_SRC="/Users/pats/Development/pas-webapps/packages/pawford-pet-company/dist"
+GENESIS_SRC="${CINDY_GENESIS_SRC:-${CINDY_ROOT}/genesis-dist}"
 
 if [ ! -d "${GENESIS_DIR}" ] || [ ! -f "${GENESIS_DIR}/index.html" ]; then
   log_warn "2024 Genesis archive missing or incomplete in ${GENESIS_DIR}."
@@ -94,7 +89,9 @@ if [ ! -d "${GENESIS_DIR}" ] || [ ! -f "${GENESIS_DIR}/index.html" ]; then
     log_info "Restoring Genesis era from source distribution: ${GENESIS_SRC}..."
     if [ "${DRY_RUN}" -eq 0 ]; then
       mkdir -p "${GENESIS_DIR}"
-      cp -r "${GENESIS_SRC}/"* "${GENESIS_DIR}/"
+      if [ -n "$(ls -A "${GENESIS_SRC}" 2>/dev/null)" ]; then
+        cp -R "${GENESIS_SRC}/." "${GENESIS_DIR}/"
+      fi
       sed -i.bak -e 's|src="/assets/|src="./assets/|g' -e 's|href="/assets/|href="./assets/|g' -e 's|href="/vite.svg"|href="./vite.svg"|g' "${GENESIS_DIR}/index.html" 2>/dev/null && rm -f "${GENESIS_DIR}/index.html.bak" || true
       cat << 'EOF' > "${GENESIS_DIR}/recap.json"
 {
@@ -135,8 +132,9 @@ if [ -d "${SITE_DIR}/.git" ]; then
   TAGS=$(git -C "${SITE_DIR}" tag -l "archive/cindy-*" 2>/dev/null || true)
   if [ -n "${TAGS}" ]; then
     for tag in ${TAGS}; do
-      SLUG=$(echo "${tag}" | sed 's|^archive/cindy-||')
-      if [[ ! "${SLUG}" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "${SLUG}" == *".."* ]] || [ "${SLUG}" = ".git" ] || [ "${SLUG}" = ".github" ]; then
+      SLUG=$(printf '%s\n' "${tag}" | sed 's|^archive/cindy-||')
+      SLUG_LOWER="$(printf '%s' "${SLUG}" | tr '[:upper:]' '[:lower:]')"
+      if [[ ! "${SLUG}" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "${SLUG}" == *".."* ]] || [ "${SLUG}" = "." ] || [ "${SLUG_LOWER}" = ".git" ] || [ "${SLUG_LOWER}" = ".github" ]; then
         log_error "Refused unsafe archive slug '${SLUG}' from tag '${tag}'."
         exit 1
       fi
@@ -155,7 +153,7 @@ import tarfile
 
 archive_dir = os.environ["ARCHIVE_DIR"]
 slug = os.environ["SLUG"]
-if not re.match(r"^[A-Za-z0-9._-]+$", slug) or ".." in slug or slug.lower() in {".git", ".github"}:
+if not re.match(r"^[A-Za-z0-9._-]+$", slug) or ".." in slug or slug == "." or slug.lower() in {".git", ".github"}:
     raise SystemExit(f"Unsafe archive slug: {slug!r}")
 
 real_archive = os.path.realpath(archive_dir)
@@ -227,7 +225,8 @@ if os.path.exists(eras_file) and not os.path.islink(eras_file):
     try:
         with open(eras_file, "r", encoding="utf-8") as f:
             existing_eras = json.load(f).get("eras", [])
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[WARN] Could not parse existing eras ledger {eras_file}: {exc}")
         existing_eras = []
 
 existing_map = {e.get("slug"): e for e in existing_eras}
@@ -270,8 +269,8 @@ for idx, slug in enumerate(subdirs, start=1):
         try:
             with open(rec_path, "r", encoding="utf-8") as rf:
                 recap = json.load(rf)
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"[WARN] Could not parse {rec_path}: {exc}")
 
     prev = existing_map.get(slug, {})
     entry = {

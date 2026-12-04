@@ -118,6 +118,10 @@ class SqsIngressConsumer:
         )
 
         try:
+            # Claim-Check pattern & at-least-once delivery ordering:
+            # SQS carries only a small JSON pointer while the large payload stays in S3.
+            # We delete from SQS and S3 *only after* local SMTP injection succeeds so a crash
+            # or transient SMTP outage never drops an approved inbound email.
             # 1. Fetch from S3 and construct RFC 822 MIME
             email_msg = fetch_and_build_email(
                 self.s3_client,
@@ -225,11 +229,12 @@ class SqsIngressConsumer:
             logger.info("Received termination signal %d. Shutting down gracefully...", signum)
             self.stop()
 
+        # Python only allows signal.signal() on the main interpreter thread; ignore
+        # ValueError when run() is executed from a background thread (e.g. in tests).
         try:
             signal.signal(signal.SIGINT, _handle_signal)
             signal.signal(signal.SIGTERM, _handle_signal)
         except (ValueError, AttributeError):
-            # Not in main thread or unsupported platform
             pass
 
         if not self.config.sqs_queue_url:

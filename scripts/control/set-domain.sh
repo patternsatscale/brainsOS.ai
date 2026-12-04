@@ -16,27 +16,49 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback preserves standalone execution without scripts/lib/.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 ENV_FILE="${BRAINSOS_ENV_FILE:-${REPO_ROOT}/.env}"
 ENV_UPSERT="${REPO_ROOT}/scripts/control/env-upsert.sh"
+
+# Read a single key from ENV_FILE, stripping outer single/double quotes (like env-upsert.sh wraps around $ values).
+read_env_key() {
+  local key="$1"
+  [ -f "${ENV_FILE}" ] || return 0
+  local raw
+  raw="$(grep -E "^${key}=" "${ENV_FILE}" | head -n 1 | cut -d'=' -f2- || true)"
+  raw="${raw%$'\r'}"
+  if [[ "${raw}" == \'*\' ]] && [ "${#raw}" -ge 2 ]; then
+    raw="${raw:1:${#raw}-2}"
+  elif [[ "${raw}" == \"*\" ]] && [ "${#raw}" -ge 2 ]; then
+    raw="${raw:1:${#raw}-2}"
+  fi
+  printf '%s' "${raw}"
+}
 
 DOMAIN=""
 URL_INPUT=""
@@ -73,6 +95,13 @@ normalize_url_host() {
   raw="${raw%%/*}"
   raw="${raw%%:*}"
   printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | tr -d ' '
+}
+
+require_arg() {
+  if [ -z "${2:-}" ] || [[ "${2}" == --* ]]; then
+    log_error "Option $1 requires a value."
+    exit 1
+  fi
 }
 
 usage() {
@@ -136,134 +165,38 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --domain)
-      DOMAIN="${2:-}"
-      shift 2
-      ;;
-    --url)
-      URL_INPUT="${2:-}"
-      shift 2
-      ;;
-    --unit-name)
-      UNIT_NAME="${2:-}"
-      shift 2
-      ;;
-    --local-domain)
-      LOCAL_DOMAIN="${2:-}"
-      shift 2
-      ;;
-    --superuser-name|--admin-name)
-      SUPERUSER_NAME="${2:-}"
-      shift 2
-      ;;
-    --superuser-username|--admin-username)
-      ADMIN_USERNAME="${2:-}"
-      shift 2
-      ;;
-    --superuser-password|--admin-password)
-      ADMIN_PASSWORD="${2:-}"
-      shift 2
-      ;;
-    --email)
-      EMAIL="${2:-}"
-      shift 2
-      ;;
-    --dns)
-      DNS_PROVIDER="${2:-}"
-      shift 2
-      ;;
-    --internal)
-      INTERNAL_MODE=true
-      shift
-      ;;
-    --mark-wizard-completed)
-      MARK_WIZARD_COMPLETED=true
-      shift
-      ;;
-    --breakglass)
-      BREAKGLASS_MODE="true"
-      shift
-      ;;
-    --no-breakglass)
-      BREAKGLASS_MODE="false"
-      shift
-      ;;
-    --user-sub)
-      USER_SUB="${2:-}"
-      shift 2
-      ;;
-    --owner-only)
-      OWNER_ONLY_MODE="true"
-      shift
-      ;;
-    --no-owner-only)
-      OWNER_ONLY_MODE="false"
-      shift
-      ;;
-    --cognito-enabled)
-      COGNITO_ENABLED_MODE="true"
-      shift
-      ;;
-    --no-cognito)
-      COGNITO_ENABLED_MODE="false"
-      shift
-      ;;
-    --cognito-region)
-      COGNITO_REGION="${2:-}"
-      shift 2
-      ;;
-    --cognito-pool-id)
-      COGNITO_POOL_ID="${2:-}"
-      shift 2
-      ;;
-    --cognito-domain)
-      COGNITO_DOMAIN="${2:-}"
-      shift 2
-      ;;
-    --cognito-client-id)
-      COGNITO_CLIENT_ID="${2:-}"
-      shift 2
-      ;;
-    --cognito-client-secret)
-      COGNITO_CLIENT_SECRET="${2:-}"
-      shift 2
-      ;;
-    --cognito-admin-group)
-      COGNITO_ADMIN_GROUP="${2:-}"
-      shift 2
-      ;;
-    --alb-oidc)
-      ALB_OIDC_MODE="true"
-      shift
-      ;;
-    --no-alb-oidc)
-      ALB_OIDC_MODE="false"
-      shift
-      ;;
-    --alb-signer-arn)
-      ALB_SIGNER_ARN="${2:-}"
-      shift 2
-      ;;
-    --alb-issuer)
-      ALB_ISSUER="${2:-}"
-      shift 2
-      ;;
-    --skip-dns-check)
-      SKIP_DNS_CHECK=true
-      shift
-      ;;
-    --force)
-      FORCE=true
-      shift
-      ;;
-    --dry-run)
-      DRY_RUN=true
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
+    --domain)              require_arg "$1" "${2:-}"; DOMAIN="$2"; shift 2 ;;
+    --url)                 require_arg "$1" "${2:-}"; URL_INPUT="$2"; shift 2 ;;
+    --unit-name)           require_arg "$1" "${2:-}"; UNIT_NAME="$2"; shift 2 ;;
+    --local-domain)        require_arg "$1" "${2:-}"; LOCAL_DOMAIN="$2"; shift 2 ;;
+    --superuser-name|--admin-name)       require_arg "$1" "${2:-}"; SUPERUSER_NAME="$2"; shift 2 ;;
+    --superuser-username|--admin-username) require_arg "$1" "${2:-}"; ADMIN_USERNAME="$2"; shift 2 ;;
+    --superuser-password|--admin-password) require_arg "$1" "${2:-}"; ADMIN_PASSWORD="$2"; shift 2 ;;
+    --email)               require_arg "$1" "${2:-}"; EMAIL="$2"; shift 2 ;;
+    --dns)                 require_arg "$1" "${2:-}"; DNS_PROVIDER="$2"; shift 2 ;;
+    --internal)            INTERNAL_MODE=true; shift ;;
+    --mark-wizard-completed) MARK_WIZARD_COMPLETED=true; shift ;;
+    --breakglass)          BREAKGLASS_MODE="true"; shift ;;
+    --no-breakglass)       BREAKGLASS_MODE="false"; shift ;;
+    --user-sub)            require_arg "$1" "${2:-}"; USER_SUB="$2"; shift 2 ;;
+    --owner-only)          OWNER_ONLY_MODE="true"; shift ;;
+    --no-owner-only)       OWNER_ONLY_MODE="false"; shift ;;
+    --cognito-enabled)     COGNITO_ENABLED_MODE="true"; shift ;;
+    --no-cognito)          COGNITO_ENABLED_MODE="false"; shift ;;
+    --cognito-region)      require_arg "$1" "${2:-}"; COGNITO_REGION="$2"; shift 2 ;;
+    --cognito-pool-id)     require_arg "$1" "${2:-}"; COGNITO_POOL_ID="$2"; shift 2 ;;
+    --cognito-domain)      require_arg "$1" "${2:-}"; COGNITO_DOMAIN="$2"; shift 2 ;;
+    --cognito-client-id)   require_arg "$1" "${2:-}"; COGNITO_CLIENT_ID="$2"; shift 2 ;;
+    --cognito-client-secret) require_arg "$1" "${2:-}"; COGNITO_CLIENT_SECRET="$2"; shift 2 ;;
+    --cognito-admin-group) require_arg "$1" "${2:-}"; COGNITO_ADMIN_GROUP="$2"; shift 2 ;;
+    --alb-oidc)            ALB_OIDC_MODE="true"; shift ;;
+    --no-alb-oidc)         ALB_OIDC_MODE="false"; shift ;;
+    --alb-signer-arn)      require_arg "$1" "${2:-}"; ALB_SIGNER_ARN="$2"; shift 2 ;;
+    --alb-issuer)          require_arg "$1" "${2:-}"; ALB_ISSUER="$2"; shift 2 ;;
+    --skip-dns-check)      SKIP_DNS_CHECK=true; shift ;;
+    --force)               FORCE=true; shift ;;
+    --dry-run)             DRY_RUN=true; shift ;;
+    -h|--help)             usage; exit 0 ;;
     *)
       log_error "Unknown option: $1"
       usage
@@ -292,11 +225,30 @@ if [ -n "${URL_INPUT}" ] && [ -z "${DOMAIN}" ]; then
   DOMAIN="${URL_INPUT}"
 fi
 
+regex_match() {
+  local pattern="$1"
+  local value="$2"
+  python3 -c 'import re, sys; sys.exit(0 if re.match(sys.argv[1], sys.argv[2]) else 1)' "${pattern}" "${value}"
+}
+
+fetch_imds_value() {
+  local path="$1"
+  command -v curl >/dev/null 2>&1 || return 0
+  local tok
+  tok="$(curl -s -f -X PUT "http://169.254.169.254/latest/api/token" \
+    -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+    --connect-timeout 1 --max-time 2 2>/dev/null || true)"
+  if [ -n "${tok}" ]; then
+    curl -s -f -H "X-aws-ec2-metadata-token: ${tok}" \
+      "http://169.254.169.254/latest/meta-data/${path}" --connect-timeout 1 --max-time 2 2>/dev/null || true
+  fi
+}
+
 if [ -z "${DOMAIN}" ]; then
   if [ "${INTERNAL_MODE}" = true ] || [ -n "${UNIT_NAME}" ] || [ -n "${LOCAL_DOMAIN}" ] || [ -n "${SUPERUSER_NAME}" ] || [ -n "${ADMIN_USERNAME}" ] || [ -n "${ADMIN_PASSWORD}" ] || [ -n "${BREAKGLASS_MODE}" ] || [ -n "${USER_SUB}" ] || [ -n "${OWNER_ONLY_MODE}" ] || [ -n "${COGNITO_ENABLED_MODE}" ] || [ -n "${ALB_OIDC_MODE}" ] || [ -n "${ALB_SIGNER_ARN}" ] || [ -n "${ALB_ISSUER}" ]; then
     if [ -f "${ENV_FILE}" ]; then
-      CURRENT_URL="$(grep -E '^BRAINSOS_URL=' "${ENV_FILE}" | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-      CURRENT_DOMAIN="$(grep -E '^BRAINSOS_DOMAIN=' "${ENV_FILE}" | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
+      CURRENT_URL="$(read_env_key BRAINSOS_URL)"
+      CURRENT_DOMAIN="$(read_env_key BRAINSOS_DOMAIN)"
       DOMAIN="${CURRENT_URL:-${CURRENT_DOMAIN:-localhost}}"
     else
       DOMAIN="localhost"
@@ -315,7 +267,7 @@ DOMAIN="$(normalize_url_host "${DOMAIN}")"
 
 if [ -n "${LOCAL_DOMAIN}" ]; then
   LOCAL_DOMAIN="$(normalize_url_host "${LOCAL_DOMAIN}")"
-  if ! python3 -c "import re, sys; sys.exit(0 if re.match(r'^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$', sys.argv[1]) else 1)" "${LOCAL_DOMAIN}"; then
+  if ! regex_match '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' "${LOCAL_DOMAIN}"; then
     log_error "Invalid local domain FQDN: '${LOCAL_DOMAIN}'"
     exit 1
   fi
@@ -323,14 +275,14 @@ fi
 
 if [ -n "${ADMIN_USERNAME}" ]; then
   ADMIN_USERNAME="$(printf '%s' "${ADMIN_USERNAME}" | tr -d ' ')"
-  if ! python3 -c "import re, sys; sys.exit(0 if re.match(r'^[a-zA-Z0-9._-]{2,64}$', sys.argv[1]) else 1)" "${ADMIN_USERNAME}"; then
+  if ! regex_match '^[a-zA-Z0-9._-]{2,64}$' "${ADMIN_USERNAME}"; then
     log_error "Invalid admin username: '${ADMIN_USERNAME}'"
     exit 1
   fi
 fi
 
 # Validate domain syntax
-if ! python3 -c "import re, sys; sys.exit(0 if re.match(r'^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$', sys.argv[1]) else 1)" "${DOMAIN}"; then
+if ! regex_match '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' "${DOMAIN}"; then
   if [ "${DOMAIN}" != "localhost" ] && [ "${INTERNAL_MODE}" != true ]; then
     log_error "Invalid fully qualified domain name: '${DOMAIN}'"
     exit 1
@@ -351,7 +303,7 @@ if [ "${TLS_MODE}" != "internal" ]; then
     log_error "ACME modes (--email) require a valid operator email address for certificate recovery."
     exit 1
   fi
-  if ! python3 -c "import re, sys; sys.exit(0 if re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', sys.argv[1]) else 1)" "${EMAIL}"; then
+  if ! regex_match '^[^@\s]+@[^@\s]+\.[^@\s]+$' "${EMAIL}"; then
     log_error "Invalid ACME email address: '${EMAIL}'"
     exit 1
   fi
@@ -394,15 +346,8 @@ except Exception:
   else
     log_info "Domain '${DOMAIN}' resolves to: ${RESOLVED_IP}"
 
-    # Query local/public IP from IMDSv2 or network
-    DETECTED_PUBLIC_IP=""
-    IMDS_TOKEN="$(curl -s -f -X PUT "http://169.254.169.254/latest/api/token" \
-      -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
-      --connect-timeout 1 --max-time 2 2>/dev/null || true)"
-    if [ -n "${IMDS_TOKEN}" ]; then
-      DETECTED_PUBLIC_IP="$(curl -s -f -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}" \
-        "http://169.254.169.254/latest/meta-data/public-ipv4" --connect-timeout 1 --max-time 2 2>/dev/null || true)"
-    fi
+    # Query public IP from IMDSv2
+    DETECTED_PUBLIC_IP="$(fetch_imds_value "public-ipv4")"
 
     if [ -n "${DETECTED_PUBLIC_IP}" ]; then
       if [ "${RESOLVED_IP}" = "${DETECTED_PUBLIC_IP}" ]; then
@@ -436,13 +381,8 @@ ENV_CHANGES=(
   "NEXTAUTH_URL=https://${DOMAIN}"
 )
 
-EFFECTIVE_LOCAL_DOM=""
-if [ -f "${ENV_FILE}" ]; then
-  EFFECTIVE_LOCAL_DOM="$(grep -E '^BRAINSOS_LOCAL_DOMAIN=' "${ENV_FILE}" | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  if [ -z "${EFFECTIVE_LOCAL_DOM}" ]; then
-    EFFECTIVE_LOCAL_DOM="$(grep -E '^BRAINSOS_MAIL_DOMAIN=' "${ENV_FILE}" | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  fi
-fi
+EFFECTIVE_LOCAL_DOM="$(read_env_key BRAINSOS_LOCAL_DOMAIN)"
+[ -z "${EFFECTIVE_LOCAL_DOM}" ] && EFFECTIVE_LOCAL_DOM="$(read_env_key BRAINSOS_MAIL_DOMAIN)"
 
 if [ -n "${LOCAL_DOMAIN}" ]; then
   EFFECTIVE_LOCAL_DOM="${LOCAL_DOMAIN}"
@@ -453,13 +393,8 @@ if [ -n "${LOCAL_DOMAIN}" ]; then
 fi
 [ -z "${EFFECTIVE_LOCAL_DOM}" ] && EFFECTIVE_LOCAL_DOM="local.brainsos.ai"
 
-EFFECTIVE_ADMIN_USER=""
-if [ -f "${ENV_FILE}" ]; then
-  EFFECTIVE_ADMIN_USER="$(grep -E '^BRAINSOS_SUPERUSER_USERNAME=' "${ENV_FILE}" | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  if [ -z "${EFFECTIVE_ADMIN_USER}" ]; then
-    EFFECTIVE_ADMIN_USER="$(grep -E '^BRAINSOS_ADMIN_USERNAME=' "${ENV_FILE}" | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  fi
-fi
+EFFECTIVE_ADMIN_USER="$(read_env_key BRAINSOS_SUPERUSER_USERNAME)"
+[ -z "${EFFECTIVE_ADMIN_USER}" ] && EFFECTIVE_ADMIN_USER="$(read_env_key BRAINSOS_ADMIN_USERNAME)"
 if [ -n "${ADMIN_USERNAME}" ]; then
   EFFECTIVE_ADMIN_USER="${ADMIN_USERNAME}"
   ENV_CHANGES+=(
@@ -492,27 +427,17 @@ if [ -n "${LOCAL_DOMAIN}" ] || [ -n "${ADMIN_USERNAME}" ] || [ -n "${SUPERUSER_N
 fi
 
 # Detect EC2 Instance ID strictly to verify passwords NEVER reuse it (#405 HIGH-3)
-DETECTED_INSTANCE_ID=""
-if [ -f "${ENV_FILE}" ]; then
-  DETECTED_INSTANCE_ID="$(grep -E '^BRAINSOS_INSTANCE_ID=' "${ENV_FILE}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-fi
-if [ -z "${DETECTED_INSTANCE_ID}" ] && [ "${DRY_RUN}" != true ] && command -v curl >/dev/null 2>&1; then
-  _IMDS_TOK="$(curl -s -f -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" --connect-timeout 1 --max-time 1 2>/dev/null || true)"
-  if [ -n "${_IMDS_TOK}" ]; then
-    DETECTED_INSTANCE_ID="$(curl -s -f -H "X-aws-ec2-metadata-token: ${_IMDS_TOK}" "http://169.254.169.254/latest/meta-data/instance-id" --connect-timeout 1 --max-time 1 2>/dev/null || true)"
-  fi
+DETECTED_INSTANCE_ID="$(read_env_key BRAINSOS_INSTANCE_ID)"
+if [ -z "${DETECTED_INSTANCE_ID}" ] && [ "${DRY_RUN}" != true ]; then
+  DETECTED_INSTANCE_ID="$(fetch_imds_value "instance-id")"
 fi
 
 _gen_rand_secret24() {
   python3 -c 'import secrets; print(secrets.token_hex(24))' 2>/dev/null || openssl rand -hex 24
 }
 
-EXISTING_BG_PASS=""
-EXISTING_AK_PASS=""
-if [ -f "${ENV_FILE}" ]; then
-  EXISTING_BG_PASS="$(grep -E '^BRAINSOS_INSTANCE_ADMIN_PASSWORD=' "${ENV_FILE}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-  EXISTING_AK_PASS="$(grep -E '^AUTHENTIK_BOOTSTRAP_PASSWORD=' "${ENV_FILE}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)"
-fi
+EXISTING_BG_PASS="$(read_env_key BRAINSOS_INSTANCE_ADMIN_PASSWORD)"
+EXISTING_AK_PASS="$(read_env_key AUTHENTIK_BOOTSTRAP_PASSWORD)"
 
 NEW_BG_SECRET="${BRAINSOS_NEW_BREAKGLASS_SECRET:-}"
 if [ -n "${NEW_BG_SECRET}" ] && [ "${NEW_BG_SECRET}" != "${DETECTED_INSTANCE_ID}" ]; then
@@ -560,13 +485,6 @@ fi
 if [ "${MARK_WIZARD_COMPLETED}" = true ]; then
   ENV_CHANGES+=("BRAINSOS_WIZARD_COMPLETED=true")
 fi
-
-read_env_key() {
-  local key="$1"
-  if [ -f "${ENV_FILE}" ]; then
-    grep -E "^${key}=" "${ENV_FILE}" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true
-  fi
-}
 
 EFFECTIVE_USER_SUB="${USER_SUB:-$(read_env_key BRAINSOS_USER_SUB)}"
 EFFECTIVE_COGNITO_ENABLED="${COGNITO_ENABLED_MODE:-$(read_env_key AUTH_COGNITO_ENABLED)}"
@@ -670,7 +588,7 @@ sync_linux_admin_accounts() {
     ${sudo_prefix} passwd -l admin 2>/dev/null || true
   fi
   if [ -d /home/admin ]; then
-    grep -q "cd ${REPO_ROOT}" /home/admin/.bashrc 2>/dev/null || printf '\ncd %s 2>/dev/null || true\n' "${REPO_ROOT}" | ${sudo_prefix} tee -a /home/admin/.bashrc >/dev/null 2>&1 || true
+    grep -qF "cd ${REPO_ROOT}" /home/admin/.bashrc 2>/dev/null || printf '\ncd %s 2>/dev/null || true\n' "${REPO_ROOT}" | ${sudo_prefix} tee -a /home/admin/.bashrc >/dev/null 2>&1 || true
     ${sudo_prefix} chown -R admin:admin /home/admin 2>/dev/null || true
   fi
 
@@ -683,7 +601,7 @@ sync_linux_admin_accounts() {
       printf '%s:%s\n' "${su_user}" "${su_pass}" | ${sudo_prefix} chpasswd 2>/dev/null || true
     fi
     if [ -d "/home/${su_user}" ]; then
-      grep -q "cd ${REPO_ROOT}" "/home/${su_user}/.bashrc" 2>/dev/null || printf '\ncd %s 2>/dev/null || true\n' "${REPO_ROOT}" | ${sudo_prefix} tee -a "/home/${su_user}/.bashrc" >/dev/null 2>&1 || true
+      grep -qF "cd ${REPO_ROOT}" "/home/${su_user}/.bashrc" 2>/dev/null || printf '\ncd %s 2>/dev/null || true\n' "${REPO_ROOT}" | ${sudo_prefix} tee -a "/home/${su_user}/.bashrc" >/dev/null 2>&1 || true
       ${sudo_prefix} chown -R "${su_user}:${su_user}" "/home/${su_user}" 2>/dev/null || true
     fi
   fi
@@ -724,46 +642,50 @@ if [ -n "${LOCAL_DOMAIN}" ]; then
     fi
   fi
 
-  # Update /etc/hosts with 127.0.1.1 <fqdn> <short-host>
-  if [ -f "${HOSTS_FILE}" ]; then
-    python3 - "${HOSTS_FILE}" "${LOCAL_DOMAIN}" "${SHORT_HOST}" <<'PYEOF' 2>/dev/null || true
-import os, sys
-hosts_path, fqdn, short_host = sys.argv[1], sys.argv[2], sys.argv[3]
-entry = f"127.0.1.1\t{fqdn} {short_host}"
-try:
-    with open(hosts_path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    new_lines = []
-    replaced = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("127.0.1.1"):
-            if not replaced:
-                new_lines.append(entry)
-                replaced = True
-        else:
-            new_lines.append(line)
-    if not replaced:
-        new_lines.append(entry)
-    with open(hosts_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(new_lines) + "\n")
-except PermissionError:
-    pass
-PYEOF
-    if ! grep -q "${LOCAL_DOMAIN}" "${HOSTS_FILE}" 2>/dev/null && command -v sudo >/dev/null 2>&1; then
-      sudo -n python3 - "${HOSTS_FILE}" "${LOCAL_DOMAIN}" "${SHORT_HOST}" <<'PYEOF' 2>/dev/null || true
-import sys
+  # Update /etc/hosts with 127.0.1.1 <fqdn> <short-host> atomically
+  update_hosts_entry() {
+    local prefix_cmd="${1:-}"
+    ${prefix_cmd} python3 - "${HOSTS_FILE}" "${LOCAL_DOMAIN}" "${SHORT_HOST}" <<'PYEOF' 2>/dev/null || return 1
+import os, sys, tempfile
 hosts_path, fqdn, short_host = sys.argv[1], sys.argv[2], sys.argv[3]
 entry = f"127.0.1.1\t{fqdn} {short_host}"
 with open(hosts_path, "r", encoding="utf-8") as f:
     lines = f.read().splitlines()
-new_lines = [l for l in lines if not l.strip().startswith("127.0.1.1")]
-new_lines.append(entry)
-with open(hosts_path, "w", encoding="utf-8") as f:
-    f.write("\n".join(new_lines) + "\n")
+new_lines = []
+replaced = False
+for line in lines:
+    if line.strip().startswith("127.0.1.1"):
+        if not replaced:
+            new_lines.append(entry)
+            replaced = True
+    else:
+        new_lines.append(line)
+if not replaced:
+    new_lines.append(entry)
+content = "\n".join(new_lines) + "\n"
+# Stage and rename within the same directory for atomic replacement.
+hosts_dir = os.path.dirname(os.path.abspath(hosts_path)) or "."
+fd, tmp_path = tempfile.mkstemp(prefix=".hosts.tmp.", dir=hosts_dir)
+try:
+    os.chmod(tmp_path, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp_path, hosts_path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PYEOF
+  }
+
+  if [ -f "${HOSTS_FILE}" ]; then
+    update_hosts_entry || true
+    if ! grep -qF "${LOCAL_DOMAIN}" "${HOSTS_FILE}" 2>/dev/null && command -v sudo >/dev/null 2>&1; then
+      update_hosts_entry "sudo -n" || true
     fi
-    if grep -q "${LOCAL_DOMAIN}" "${HOSTS_FILE}" 2>/dev/null; then
+    if grep -qF "${LOCAL_DOMAIN}" "${HOSTS_FILE}" 2>/dev/null; then
       log_success "Updated ${HOSTS_FILE} with 127.0.1.1 ${LOCAL_DOMAIN} ${SHORT_HOST}."
     fi
   fi

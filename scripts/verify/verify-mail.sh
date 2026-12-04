@@ -175,29 +175,27 @@ print("   [INFO] Dispatched message from terrastella@brainsos.local to admin@bra
 time.sleep(1.5)
 
 # 2. Check Admin INBOX via IMAP
-M = imaplib.IMAP4("127.0.0.1", imap_port)
-M.login("admin@brainsos.local", admin_pass)
-status, count = M.select("INBOX")
-if status != "OK":
-    print("   [ERROR] Failed to select admin INBOX")
-    sys.exit(1)
+with imaplib.IMAP4("127.0.0.1", imap_port) as M:
+    M.login("admin@brainsos.local", admin_pass)
+    status, count = M.select("INBOX")
+    if status != "OK" or not count or not count[0]:
+        print("   [ERROR] Failed to select admin INBOX")
+        sys.exit(1)
 
-total = int(count[0])
-found = False
-for seq in range(max(1, total - 5), total + 1):
-    typ, data = M.fetch(str(seq), "(RFC822)")
-    if typ == "OK" and data:
-        raw = data[0][1].decode("utf-8", errors="replace")
-        if test_subject in raw:
-            found = True
-            break
+    total = int(count[0])
+    found = False
+    for seq in range(max(1, total - 5), total + 1):
+        typ, data = M.fetch(str(seq), "(RFC822)")
+        if typ == "OK" and data and isinstance(data[0], tuple):
+            raw = data[0][1].decode("utf-8", errors="replace")
+            if test_subject in raw:
+                found = True
+                break
 
-if not found:
-    print(f"   [ERROR] Dispatched message not found in Admin INBOX (scanned latest 5 of {total} messages)")
-    sys.exit(1)
-print(f"   [SUCCESS] Dispatched email verified in Admin INBOX (Total messages: {total})")
-M.close()
-M.logout()
+    if not found:
+        print(f"   [ERROR] Dispatched message not found in Admin INBOX (scanned latest 5 of {total} messages)")
+        sys.exit(1)
+    print(f"   [SUCCESS] Dispatched email verified in Admin INBOX (Total messages: {total})")
 EOF
 log_success "SMTP delivery to IMAP inbox roundtrip verified."
 
@@ -213,35 +211,33 @@ import sys
 imap_port = int(os.environ["IMAP_PORT"])
 admin_pass = os.environ["ADMIN_PASS"]
 
-M = imaplib.IMAP4("127.0.0.1", imap_port)
-M.login("admin@brainsos.local", admin_pass)
-status, folders = M.list()
-if status != "OK" or not folders:
-    print("   [ERROR] Failed to list folders for admin")
-    sys.exit(1)
+with imaplib.IMAP4("127.0.0.1", imap_port) as M:
+    M.login("admin@brainsos.local", admin_pass)
+    status, folders = M.list()
+    if status != "OK" or not folders:
+        print("   [ERROR] Failed to list folders for admin")
+        sys.exit(1)
 
-folder_names = [f.decode("utf-8", errors="replace") for f in folders]
-has_agent_fleet = any("Agent Fleet" in fn for fn in folder_names)
-has_terrastella = any("Agent Fleet/terrastella" in fn for fn in folder_names)
+    folder_names = [f.decode("utf-8", errors="replace") for f in folders]
+    has_agent_fleet = any("Agent Fleet" in fn for fn in folder_names)
+    has_terrastella = any("Agent Fleet/terrastella" in fn for fn in folder_names)
 
-if not has_agent_fleet or not has_terrastella:
-    print(f"   [ERROR] Expected shared namespace 'Agent Fleet' missing. Folders found: {folder_names}")
-    sys.exit(1)
+    if not has_agent_fleet or not has_terrastella:
+        print(f"   [ERROR] Expected shared namespace 'Agent Fleet' missing. Folders found: {folder_names}")
+        sys.exit(1)
 
-print("   [SUCCESS] Admin sidebar folder tree includes shared 'Agent Fleet' hierarchy:")
-for fn in folder_names:
-    if "Agent Fleet" in fn:
-        print(f"      - {fn}")
+    print("   [SUCCESS] Admin sidebar folder tree includes shared 'Agent Fleet' hierarchy:")
+    for fn in folder_names:
+        if "Agent Fleet" in fn:
+            print(f"      - {fn}")
 
-# Verify admin can inspect agent's shared mailbox
-status, count = M.select('"Agent Fleet/terrastella"')
-if status != "OK":
-    print("   [ERROR] Admin failed to select shared folder 'Agent Fleet/terrastella'")
-    sys.exit(1)
+    # Verify admin can inspect agent's shared mailbox
+    status, count = M.select('"Agent Fleet/terrastella"')
+    if status != "OK" or not count or not count[0]:
+        print("   [ERROR] Admin failed to select shared folder 'Agent Fleet/terrastella'")
+        sys.exit(1)
 
-print(f"   [SUCCESS] Admin successfully selected 'Agent Fleet/terrastella' (Message count: {count[0].decode()})")
-M.close()
-M.logout()
+    print(f"   [SUCCESS] Admin successfully selected 'Agent Fleet/terrastella' (Message count: {count[0].decode()})")
 EOF
 log_success "Shared Mailbox architecture and IMAP ACL visibility verified."
 
@@ -257,52 +253,46 @@ import sys
 imap_port = int(os.environ["IMAP_PORT"])
 agent_pass = os.environ["AGENT_PASS"]
 
-M = imaplib.IMAP4("127.0.0.1", imap_port)
-M.login("terrastella@brainsos.local", agent_pass)
-status, folders = M.list()
-folder_names = [f.decode("utf-8", errors="replace") for f in folders]
+with imaplib.IMAP4("127.0.0.1", imap_port) as M:
+    M.login("terrastella@brainsos.local", agent_pass)
+    status, folders = M.list()
+    folder_names = [f.decode("utf-8", errors="replace") for f in (folders or [])]
 
-# Verify agent does NOT have access to Agent Fleet or Admin mailbox
-if any("Agent Fleet" in fn for fn in folder_names):
-    print("   [ERROR] Security violation: Agent account has access to shared fleet namespaces!")
-    sys.exit(1)
-
-try:
-    status, _ = M.select('"Agent Fleet/admin"')
-    if status == "OK":
-        print("   [ERROR] Security violation: Agent selected Admin mailbox!")
+    # Verify agent does NOT have access to Agent Fleet or Admin mailbox
+    if any("Agent Fleet" in fn for fn in folder_names):
+        print("   [ERROR] Security violation: Agent account has access to shared fleet namespaces!")
         sys.exit(1)
-except Exception:
-    pass
 
-print("   [SUCCESS] Agent mailbox isolated. Zero shared namespace leakage into tenant context.")
-
-# Verify Agent CANNOT delete messages, expunge, or alter ACLs (Immutability guarantee)
-status, _ = M.select("INBOX")
-if status == "OK":
-    # Verify agent cannot run SETACL to elevate privileges
-    typ, data = M._simple_command("SETACL", "INBOX", "owner", "lrswipkxteda")
-    if typ == "OK":
-        print("   [ERROR] Security violation: Agent was able to escalate privileges via SETACL!")
-        sys.exit(1)
-    print("   [SUCCESS] Agent privilege escalation blocked: SETACL rejected.")
-
-    # Check that any delete/expunge is denied
-    typ, search_data = M.search(None, "ALL")
-    if search_data and search_data[0]:
-        num = search_data[0].split()[-1]
-        M.store(num, "+FLAGS", r"(\Deleted)")
-        typ, fetch_data = M.fetch(num, "(FLAGS)")
-        if rb"\Deleted" in fetch_data[0]:
-            print("   [ERROR] Security violation: Agent was able to set \\\\Deleted flag on message!")
+    try:
+        status, _ = M.select('"Agent Fleet/admin"')
+        if status == "OK":
+            print("   [ERROR] Security violation: Agent selected Admin mailbox!")
             sys.exit(1)
-        print("   [SUCCESS] Message deletion blocked: \\\\Deleted flag disallowed on agent inbox.")
+    except imaplib.IMAP4.error:
+        pass
 
-try:
-    M.close()
-except Exception:
-    pass
-M.logout()
+    print("   [SUCCESS] Agent mailbox isolated. Zero shared namespace leakage into tenant context.")
+
+    # Verify Agent CANNOT delete messages, expunge, or alter ACLs (Immutability guarantee)
+    status, _ = M.select("INBOX")
+    if status == "OK":
+        typ, _data = M._simple_command("SETACL", "INBOX", "owner", "lrswipkxteda")
+        if typ == "OK":
+            print("   [ERROR] Security violation: Agent was able to escalate privileges via SETACL!")
+            sys.exit(1)
+        print("   [SUCCESS] Agent privilege escalation blocked: SETACL rejected.")
+
+        typ, search_data = M.search(None, "ALL")
+        if search_data and search_data[0]:
+            num = search_data[0].split()[-1]
+            M.store(num, "+FLAGS", r"(\Deleted)")
+            typ, fetch_data = M.fetch(num, "(FLAGS)")
+            if typ == "OK" and fetch_data and isinstance(fetch_data[0], (bytes, tuple)):
+                raw_flags = fetch_data[0][0] if isinstance(fetch_data[0], tuple) else fetch_data[0]
+                if rb"\Deleted" in raw_flags:
+                    print("   [ERROR] Security violation: Agent was able to set \\\\Deleted flag on message!")
+                    sys.exit(1)
+            print("   [SUCCESS] Message deletion blocked: \\\\Deleted flag disallowed on agent inbox.")
 
 EOF
 log_success "Multi-tenant isolation and anti-deletion protections strictly verified."

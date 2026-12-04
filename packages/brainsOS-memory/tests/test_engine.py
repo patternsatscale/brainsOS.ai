@@ -1,10 +1,24 @@
 """Tests for OKFEngine CRUD, keyword search, and prompt synthesis."""
 
+import logging
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from brainsos_memory.okf.engine import OKFEngine
+from brainsos_memory.vector.base import SearchResult, VectorStore
+
+
+class _FailingVectorStore(VectorStore):
+    def upsert_note(self, note) -> None:
+        raise RuntimeError("vector store offline")
+
+    def query(self, query_text: str, limit: int = 5, category: str | None = None) -> list[SearchResult]:
+        return []
+
+    def delete_note(self, rel_path: str) -> None:
+        pass
 
 
 class TestOKFEngine(unittest.TestCase):
@@ -128,6 +142,26 @@ class TestOKFEngine(unittest.TestCase):
                     os.environ[k] = v
                 else:
                     os.environ.pop(k, None)
+
+    def test_write_note_cleans_tmp_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            engine = OKFEngine(root_dir=tmp_dir)
+            with patch("brainsos_memory.okf.engine.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    engine.write_note(rel_path="knowledge/fail.md", content="hello")
+
+            self.assertFalse(os.path.exists(os.path.join(tmp_dir, "knowledge", "fail.md.tmp")))
+            ok, violations = engine.validate_purity()
+            self.assertTrue(ok, f"Stray temp file broke purity: {violations}")
+
+    def test_write_note_logs_debug_when_vector_upsert_fails(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            engine = OKFEngine(root_dir=tmp_dir, vector_store=_FailingVectorStore())
+            with self.assertLogs("brainsos_memory.okf.engine", level=logging.DEBUG) as cm:
+                note = engine.write_note(rel_path="knowledge/resilient.md", content="Markdown still saved.")
+            self.assertEqual(note.rel_path, "knowledge/resilient.md")
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, "knowledge", "resilient.md")))
+            self.assertTrue(any("Vector store upsert failed" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class ChatMessage(BaseModel):
     """Single chat turn in an agent conversation."""
 
+    # extra="forbid" across all IPC models rejects unknown/injected fields at boundary deserialization.
     model_config = ConfigDict(extra="forbid")
 
     role: Literal["system", "user", "assistant", "tool"]

@@ -7,25 +7,30 @@
 # Zero manual certificate imports required on client devices.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-CYAN='\033[0;36m'
-MAGENTA='\033[0;35m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: test_v053_ci_and_scripts.py copies setup-wildcard-ssl.sh alone into tmp_path.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  CYAN='\033[0;36m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 cd "${REPO_ROOT}"
 
 # Rule 13: Execution environment precondition
@@ -35,7 +40,7 @@ if [ ! -f .env ]; then
   exit 1
 fi
 
-# Load current .env
+# Load current .env (set -a exports variables to child commands like sst/reload-env).
 set -a
 . ./.env
 set +a
@@ -64,19 +69,19 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --zone)
-      ZONE_NAME="$2"
+      ZONE_NAME="${2:?--zone requires a domain}"
       shift 2
       ;;
     --prefix)
-      APPLIANCE_PREFIX="$2"
+      APPLIANCE_PREFIX="${2:?--prefix requires a subdomain}"
       shift 2
       ;;
     --profile)
-      AWS_PROFILE_CHOICE="$2"
+      AWS_PROFILE_CHOICE="${2:?--profile requires a profile name}"
       shift 2
       ;;
     --method)
-      DEPLOY_METHOD="$2"
+      DEPLOY_METHOD="${2:?--method requires a deployment method}"
       shift 2
       ;;
     --non-interactive)
@@ -91,6 +96,13 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+read_aws_profile_creds() {
+  local profile="$1"
+  RESOLVED_KEY="$(aws configure get aws_access_key_id --profile "${profile}" 2>/dev/null || true)"
+  RESOLVED_SECRET="$(aws configure get aws_secret_access_key --profile "${profile}" 2>/dev/null || true)"
+  RESOLVED_REGION="$(aws configure get region --profile "${profile}" 2>/dev/null || echo 'us-east-1')"
+}
 
 echo -e "${BOLD}${CYAN}"
 echo "══════════════════════════════════════════════════════════════════════════════"
@@ -155,13 +167,11 @@ if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     if [ "${NON_INTERACTIVE}" != true ] && [ "${HAS_AWS_CLI}" = true ]; then
       read -r -p "Would you like to sync your AWS profile credentials to GitHub Secrets? (y/N): " SYNC_GH
       if [[ "${SYNC_GH}" =~ ^[Yy]$ ]]; then
-        AWS_K_ID="$(aws configure get aws_access_key_id --profile "${AWS_PROFILE}" 2>/dev/null || true)"
-        AWS_S_KEY="$(aws configure get aws_secret_access_key --profile "${AWS_PROFILE}" 2>/dev/null || true)"
-        AWS_REG="$(aws configure get region --profile "${AWS_PROFILE}" 2>/dev/null || echo 'us-east-1')"
-        if [ -n "${AWS_K_ID}" ] && [ -n "${AWS_S_KEY}" ]; then
-          gh secret set AWS_ACCESS_KEY_ID --body "${AWS_K_ID}" >/dev/null 2>&1 || true
-          gh secret set AWS_SECRET_ACCESS_KEY --body "${AWS_S_KEY}" >/dev/null 2>&1 || true
-          gh secret set AWS_REGION --body "${AWS_REG}" >/dev/null 2>&1 || true
+        read_aws_profile_creds "${AWS_PROFILE}"
+        if [ -n "${RESOLVED_KEY}" ] && [ -n "${RESOLVED_SECRET}" ]; then
+          gh secret set AWS_ACCESS_KEY_ID --body "${RESOLVED_KEY}" >/dev/null 2>&1 || true
+          gh secret set AWS_SECRET_ACCESS_KEY --body "${RESOLVED_SECRET}" >/dev/null 2>&1 || true
+          gh secret set AWS_REGION --body "${RESOLVED_REGION}" >/dev/null 2>&1 || true
           log_success "Synced AWS credentials to GitHub repository secrets."
         fi
       fi
@@ -227,6 +237,7 @@ ZONE_NAME="${ZONE_NAME%.}"
 TARGET_DOMAIN="${APPLIANCE_PREFIX}.local.${ZONE_NAME}"
 WILDCARD_DOMAIN="*.local.${ZONE_NAME}"
 
+# Validate zone/prefix before writing .env to block newline/whitespace injection.
 python3 - "${ZONE_NAME}" "${APPLIANCE_PREFIX}" "${TARGET_DOMAIN}" << 'EOF'
 import re
 import sys
@@ -320,9 +331,7 @@ RESOLVED_SECRET=""
 RESOLVED_REGION="us-east-1"
 
 if [ "${HAS_AWS_CLI}" = true ]; then
-  RESOLVED_KEY="$(aws configure get aws_access_key_id --profile "${AWS_PROFILE}" 2>/dev/null || true)"
-  RESOLVED_SECRET="$(aws configure get aws_secret_access_key --profile "${AWS_PROFILE}" 2>/dev/null || true)"
-  RESOLVED_REGION="$(aws configure get region --profile "${AWS_PROFILE}" 2>/dev/null || echo 'us-east-1')"
+  read_aws_profile_creds "${AWS_PROFILE}"
 fi
 
 # Update .env parameters safely via atomic 0600 env-upsert helper

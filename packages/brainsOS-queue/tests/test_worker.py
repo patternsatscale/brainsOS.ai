@@ -136,6 +136,72 @@ class TestQueueWorker(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(completed_events[0].energy_millijoules > 0)
         self.assertEqual(completed_events[0].agent_id, "terrastella")
 
+    async def test_worker_calls_public_notify_on_retry(self):
+        """Verify retry path calls public backend.notify() rather than private _get_event."""
+        from unittest.mock import patch
+
+        queue = WorkQueue("notify_retry_test")
+        attempts = 0
+
+        async def flaky_handler(task: Task):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("first try fails")
+            return "ok"
+
+        worker = FIFOQueueWorker(queue=queue, handler=flaky_handler, concurrency=1, backoff_base=0.01)
+        with patch.object(queue.backend, "notify", wraps=queue.backend.notify) as spy_notify:
+            worker.start()
+            task = await queue.enqueue({"k": "v"}, max_retries=2)
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                t = await queue.get_task(task.id)
+                if t and t.status == TaskStatus.COMPLETED:
+                    break
+                await asyncio.sleep(0.02)
+            await worker.stop(drain=False)
+
+        self.assertGreaterEqual(spy_notify.call_count, 1)
+        final_task = await queue.get_task(task.id)
+        self.assertIsNotNone(final_task)
+        self.assertEqual(final_task.status, TaskStatus.COMPLETED)
+
+    async def test_worker_releases_semaphore_on_acquire_exception(self):
+        """Verify an exception in acquire_task() never permanently leaks a semaphore permit."""
+        queue = WorkQueue("acquire_error_test")
+        calls = 0
+        original_acquire = queue.acquire_task
+
+        async def flaky_acquire(worker_id: str, lease_timeout_sec: float = 120.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient sqlite lock")
+            return await original_acquire(worker_id=worker_id, lease_timeout_sec=lease_timeout_sec)
+
+        queue.acquire_task = flaky_acquire  # type: ignore[method-assign]
+        processed = []
+
+        async def handler(task: Task):
+            processed.append(task.id)
+            return "ok"
+
+        worker = FIFOQueueWorker(queue=queue, handler=handler, concurrency=1, poll_interval=0.02)
+        task = await queue.enqueue({"ok": True})
+        worker.start()
+
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            t = await queue.get_task(task.id)
+            if t and t.status == TaskStatus.COMPLETED:
+                break
+            await asyncio.sleep(0.02)
+
+        await worker.stop(drain=False)
+        self.assertEqual(processed, [task.id])
+        self.assertEqual(worker._semaphore._value, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

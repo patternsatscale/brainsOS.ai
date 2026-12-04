@@ -1,21 +1,8 @@
 import React from 'react';
-import {
-  Menu,
-  Terminal,
-  Mail,
-  GitBranch,
-  Shield,
-  Network,
-  Activity,
-  Cpu,
-  Sliders,
-  Users,
-  HelpCircle,
-  KeyRound,
-  Maximize2
-} from 'lucide-react';
-import { SUBSYSTEMS, Subsystem } from '../data/subsystems';
+import { Menu, Sliders, Maximize2 } from 'lucide-react';
+import { SUBSYSTEMS } from '../data/subsystems';
 import { AuthenticatedUser, getInitials } from '../types/user';
+import { SubsystemIcon } from './SubsystemIcon';
 
 interface ThinSpineProps {
   activeKey: string;
@@ -28,6 +15,13 @@ interface ThinSpineProps {
   hasUpdateAvailable?: boolean;
 }
 
+/**
+ * Fixed ultra-slim left navigation rail (`w-14 sm:w-16`, ~56–64px) that preserves
+ * >96% horizontal viewport real estate for embedded subsystem apps.
+ *
+ * Pins the Operating System Control Center (`#spine-btn-system`) to the bottom cluster
+ * alongside the `hasUpdateAvailable` indicator dot so OS actions remain separated from apps.
+ */
 export const ThinSpine: React.FC<ThinSpineProps> = ({
   activeKey,
   onSelectSubsystem,
@@ -38,40 +32,6 @@ export const ThinSpine: React.FC<ThinSpineProps> = ({
   user,
   hasUpdateAvailable = false
 }) => {
-  const renderIcon = (sub: Subsystem) => {
-    switch (sub.id) {
-      case 'editor':
-      case 'console':
-        return <Terminal className="w-5 h-5" />;
-      case 'mail':
-      case 'comms':
-        return <Mail className="w-5 h-5" />;
-      case 'git':
-        return <GitBranch className="w-5 h-5" />;
-      case 'gateway':
-      case 'security':
-        return <Shield className="w-5 h-5" />;
-      case 'egress':
-      case 'network':
-        return <Network className="w-5 h-5" />;
-      case 'secrets':
-      case 'vault':
-        return <KeyRound className="w-5 h-5" />;
-      case 'telemetry':
-      case 'trace':
-        return <Activity className="w-5 h-5" />;
-      case 'system':
-        return <Cpu className="w-5 h-5" />;
-      case 'auth':
-      case 'users':
-        return <Users className="w-5 h-5" />;
-      case 'help':
-        return <HelpCircle className="w-5 h-5" />;
-      default:
-        return <Terminal className="w-5 h-5" />;
-    }
-  };
-
   const appSubsystems = Object.values(SUBSYSTEMS).filter((sub) => sub.id !== 'system');
   const systemSub = SUBSYSTEMS.system;
   const isSystemActive = activeKey === 'system';
@@ -121,7 +81,7 @@ export const ThinSpine: React.FC<ThinSpineProps> = ({
                   className="transition-transform group-hover:scale-110"
                   style={{ color: isActive ? sub.color : undefined }}
                 >
-                  {renderIcon(sub)}
+                  <SubsystemIcon id={sub.id} className="w-5 h-5" />
                 </div>
               </button>
             </React.Fragment>

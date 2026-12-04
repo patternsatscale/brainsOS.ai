@@ -9,7 +9,8 @@ model_list:
     litellm_params:
       model: os.environ/BRAINSOS_CORE_MODEL
       api_base: os.environ/OLLAMA_API_BASE
-      # Hardware serialization: Protects unified LPDDR5x memory bus on GB10 / Apple Silicon
+      # Hardware serialization (Rule 3): caps concurrent inference to 1 request so the shared
+      # unified LPDDR5x memory bus on GB10 / Apple Silicon does not thrash under parallel loads.
       max_parallel_requests: 1
       timeout: 300
       num_ctx: 131072
@@ -49,7 +50,7 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   # Dedicated PostgreSQL control plane database connection
   database_url: os.environ/DATABASE_URL
-  # Dynamic persistence: stores model definitions in database across restarts
+  # Dynamic persistence: saves UI/API-added models in `litellm-db` so they survive container restarts.
   store_model_in_db: true
-  # Disable environment-credential login path (security hardening per documentation)
+  # Block authenticating to the proxy with host provider env vars; callers must present a virtual or master key.
   disable_env_credential_login: true

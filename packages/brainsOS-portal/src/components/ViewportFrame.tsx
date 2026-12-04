@@ -1,20 +1,8 @@
 import React, { useState, useRef } from 'react';
-import {
-  ExternalLink,
-  RotateCw,
-  Terminal,
-  Mail,
-  GitBranch,
-  Shield,
-  Network,
-  Activity,
-  Cpu,
-  Users,
-  KeyRound,
-  HelpCircle
-} from 'lucide-react';
+import { ExternalLink, RotateCw } from 'lucide-react';
 import { Subsystem, SUBSYSTEMS } from '../data/subsystems';
 import { HelpView } from './HelpView';
+import { SubsystemIcon } from './SubsystemIcon';
 import { SystemManager } from './SystemManager';
 
 interface ViewportFrameProps {
@@ -23,54 +11,242 @@ interface ViewportFrameProps {
   customUrls?: Record<string, string>;
 }
 
+type ScheduleTimerFn = (fn: () => void, delayMs: number) => number;
+
+const AUTH_FLOW_PREFIXES = [
+  '/if/flow/default-authentication-flow',
+  '/flows/-/default/authentication',
+  '/if/flow/default-invalidation-flow',
+  '/flows/-/default/invalidation',
+] as const;
+
+/**
+ * Self-heal transient ingress restarts (e.g. Caddy restarted by First-Boot Wizard's
+ * `reload-env.sh` while the operator is already signed in).
+ *
+ * Same-Origin Policy mechanism: when an iframe lands on a browser error page
+ * (`chrome-error://`) or cross-origin error surface, reading `contentWindow.location.href`
+ * either returns blank/`chrome-error://` or throws a `SecurityError`. We catch that as a
+ * transient failure and retry with linear backoff via `frameEl.dataset.retryCount`.
+ */
+function handleTransientErrorLoad(
+  frameEl: HTMLIFrameElement,
+  targetUrl: string,
+  useLiveUrl: boolean,
+  scheduleTimer: ScheduleTimerFn
+): boolean {
+  let landedOnErrorPage = false;
+  try {
+    const href = frameEl.contentWindow?.location?.href || '';
+    landedOnErrorPage = href === '' || href.startsWith("chrome-error://");
+  } catch (err: unknown) {
+    console.debug('[ViewportFrame] Error checking iframe href (treating as transient load failure):', err);
+    landedOnErrorPage = true;
+  }
+
+  if (landedOnErrorPage && useLiveUrl) {
+    const attempts = Number(frameEl.dataset.retryCount || '0');
+    if (attempts < 8) {
+      frameEl.dataset.retryCount = String(attempts + 1);
+      scheduleTimer(() => {
+        if (frameEl.isConnected) {
+          frameEl.src = targetUrl;
+        }
+      }, 1500 * (attempts + 1));
+    }
+    return true;
+  }
+
+  frameEl.dataset.retryCount = '0';
+  return false;
+}
+
+/**
+ * Break out of expired-IdP iframe redirects cleanly using a 60-second `sessionStorage`
+ * cooldown guard (`brainsos:iframe-auth-redirect-at`).
+ *
+ * Why: When Authentik's IdP session expires while Caddy's outpost cookie is still valid,
+ * a plain top-level reload would bounce straight back into the iframe flow (infinite loop).
+ * Redirecting `window.top` once signs the operator back in and returns to the active tab;
+ * if another redirect occurred within 60s, the operator can sign in inside the frame.
+ */
+function redirectTopWindowOnIframeAuth(win: Window): boolean {
+  const iframePath = win.location?.pathname || '';
+  if (!AUTH_FLOW_PREFIXES.some((prefix) => iframePath.startsWith(prefix))) {
+    return false;
+  }
+  const guardKey = 'brainsos:iframe-auth-redirect-at';
+  const last = Number(window.sessionStorage.getItem(guardKey) || '0');
+  if (Date.now() - last > 60_000) {
+    window.sessionStorage.setItem(guardKey, String(Date.now()));
+    const back = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    window.top?.location.assign(
+      `/flows/-/default/authentication/?next=${encodeURIComponent(back)}`
+    );
+  }
+  return true;
+}
+
+/**
+ * Auto-click Langfuse's "brainsOS SSO" button on `/auth/sign-in` so operators don't
+ * see an extra login screen after already authenticating at the Caddy perimeter.
+ */
+function scheduleLangfuseSsoClick(
+  frameEl: HTMLIFrameElement,
+  key: string,
+  iframeSearch: string,
+  scheduleTimer: ScheduleTimerFn
+): void {
+  const win = frameEl.contentWindow as (Window & { __brainsosLangfuseSsoClicked?: boolean }) | null;
+  const doc = frameEl.contentDocument;
+  if (!doc || !win || (key !== 'telemetry' && key !== 'trace') || iframeSearch.includes('error') || win.__brainsosLangfuseSsoClicked) {
+    return;
+  }
+
+  let tries = 0;
+  const tryClickSso = () => {
+    if (!frameEl.isConnected) return;
+    tries += 1;
+    try {
+      const curDoc = frameEl.contentDocument || doc;
+      const curWin = (frameEl.contentWindow as (Window & { __brainsosLangfuseSsoClicked?: boolean }) | null) || win;
+      const curPath = curWin?.location?.pathname || '';
+      const curSearch = curWin?.location?.search || '';
+      if (curSearch.includes('error') || curWin?.__brainsosLangfuseSsoClicked) {
+        return;
+      }
+      if (curPath.startsWith('/auth/sign-in')) {
+        const btns = Array.from(curDoc.querySelectorAll('button')) as HTMLButtonElement[];
+        const ssoBtn = btns.find((b) => /brainsOS SSO|Authentik|SSO/i.test(b.textContent || ''));
+        if (ssoBtn && !ssoBtn.disabled) {
+          curWin.__brainsosLangfuseSsoClicked = true;
+          ssoBtn.click();
+          return;
+        }
+      }
+      if (tries < 30) {
+        scheduleTimer(tryClickSso, 200);
+      }
+    } catch (err: unknown) {
+      console.debug('[ViewportFrame] Langfuse SSO poll interrupted:', err);
+    }
+  };
+  scheduleTimer(tryClickSso, 200);
+}
+
+/** Apply obsidian dark-mode root classes and color-scheme hints to same-origin child iframes. */
+function applyIframeDarkTheme(doc: Document): void {
+  doc.documentElement.classList.add('dark');
+  doc.documentElement.setAttribute('data-theme', 'dark');
+  doc.documentElement.style.colorScheme = 'dark';
+  doc.body?.classList.add('dark');
+}
+
+/**
+ * Intercept `mailto:` links inside SOGo Webmail in the DOM capture phase so clicking an
+ * email address opens SOGo's in-app composer instead of launching an external OS mail client.
+ */
+function bindSogoMailtoHandler(doc: Document, win: any, key: string): void {
+  if ((key !== 'mail' && key !== 'comms') || win.__brainsosMailtoBound) {
+    return;
+  }
+  win.__brainsosMailtoBound = true;
+  doc.addEventListener(
+    'click',
+    (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const link = target?.closest
+        ? (target.closest('a[href^="mailto:"], a[href^="MAILTO:"]') as HTMLAnchorElement | null)
+        : null;
+      if (!link) return;
+      const href = link.getAttribute('href');
+      if (!href || !/^mailto:/i.test(href)) return;
+
+      link.removeAttribute('target');
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') {
+        ev.stopImmediatePropagation();
+      }
+
+      const synthEvent = {
+        target: link,
+        currentTarget: link,
+        stopPropagation: () => {},
+        preventDefault: () => {},
+      };
+
+      if (win.$messageController && typeof win.$messageController.newMessage === 'function') {
+        win.$messageController.newMessage(synthEvent, href);
+        return;
+      }
+
+      const mbCtrl = win.$mailboxController;
+      if (mbCtrl?.account?.$newMessage && win.angular) {
+        const bodyEl = win.angular.element(doc.body);
+        const injector = bodyEl.injector?.();
+        const scope = bodyEl.scope?.();
+        if (injector) {
+          const $mdDialog = injector.get('$mdDialog');
+          const $q = injector.get('$q');
+          mbCtrl.account.$newMessage({ mailto: href }).then((message: any) => {
+            const onCompleteDeferred = $q.defer();
+            $mdDialog.show({
+              parent: bodyEl,
+              targetEvent: ev,
+              clickOutsideToClose: false,
+              escapeToClose: false,
+              templateUrl: 'UIxMailEditor',
+              controller: 'MessageEditorController',
+              controllerAs: 'editor',
+              onComplete: (_s: any, el: any) => onCompleteDeferred.resolve(el),
+              locals: {
+                stateParent: scope,
+                stateAccount: mbCtrl.account,
+                stateMessage: message,
+                onCompletePromise: () => onCompleteDeferred.promise,
+              },
+            });
+          });
+        }
+      }
+    },
+    true
+  );
+}
+
 export const ViewportFrame: React.FC<ViewportFrameProps> = ({
   subsystem,
   useLiveUrl = false,
   customUrls = {}
 }) => {
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
+  const timersRef = useRef<Set<number>>(new Set());
+  // Lazy-mount persistence: keep visited subsystem iframes mounted (CSS-hidden when inactive)
+  // so switching tabs never discards unsaved editor buffers, mail drafts, or PTY scrollback.
   const [visitedKeys, setVisitedKeys] = useState<string[]>(() => [subsystem.id]);
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const scheduleTimer = React.useCallback<ScheduleTimerFn>((fn, delayMs) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      fn();
+    }, delayMs);
+    timersRef.current.add(id);
+    return id;
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current.clear();
+    };
+  }, []);
 
   // Lazy-mount: Keep track of all visited subsystems so their iframes persist across tab changes
   React.useEffect(() => {
     setVisitedKeys((prev) => (prev.includes(subsystem.id) ? prev : [...prev, subsystem.id]));
   }, [subsystem.id]);
-
-  const renderIcon = (id: string, color: string) => {
-    const props = { className: "w-4 h-4", style: { color } };
-    switch (id) {
-      case 'editor':
-      case 'console':
-        return <Terminal {...props} />;
-      case 'mail':
-      case 'comms':
-        return <Mail {...props} />;
-      case 'git':
-        return <GitBranch {...props} />;
-      case 'gateway':
-      case 'security':
-        return <Shield {...props} />;
-      case 'egress':
-      case 'network':
-        return <Network {...props} />;
-      case 'secrets':
-      case 'vault':
-        return <KeyRound {...props} />;
-      case 'telemetry':
-      case 'trace':
-        return <Activity {...props} />;
-      case 'system':
-        return <Cpu {...props} />;
-      case 'auth':
-      case 'users':
-        return <Users {...props} />;
-      case 'help':
-        return <HelpCircle {...props} />;
-      default:
-        return <Terminal {...props} />;
-    }
-  };
 
   const computeLiveUrl = (item: Subsystem, overrideUrl?: string) => {
     if (overrideUrl) return overrideUrl;
@@ -141,7 +317,7 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
   const handleRefresh = () => {
     setIsRefreshing(true);
     if (subsystem.id === 'help' || subsystem.id === 'system') {
-      setTimeout(() => setIsRefreshing(false), 300);
+      scheduleTimer(() => setIsRefreshing(false), 300);
       return;
     }
     const activeFrame = iframeRefs.current[subsystem.id];
@@ -152,7 +328,7 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
         activeFrame.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;padding:0;background:#0B0E14;overflow:hidden;}</style></head><body>${subsystem.previewHtml}</body></html>`;
       }
     }
-    setTimeout(() => setIsRefreshing(false), 500);
+    scheduleTimer(() => setIsRefreshing(false), 500);
   };
 
   const handleOpenExternal = () => {
@@ -168,7 +344,7 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
       {/* Ultra-Slim Subsystem Header Bar (h-10) */}
       <header className="h-10 px-4 border-b border-white/10 bg-[#0B0E14]/90 backdrop-blur-md flex items-center justify-between text-xs font-mono shrink-0 z-10 select-none">
         <div className="flex items-center gap-2.5">
-          {renderIcon(subsystem.id, subsystem.color)}
+          <SubsystemIcon id={subsystem.id} color={subsystem.color} className="w-4 h-4" />
           <span className="font-headline font-bold text-white tracking-tight">
             {currentCustomUrl && currentCustomUrl.includes('/settings')
               ? 'Profile Settings'
@@ -261,126 +437,27 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
               title={`${item.title} Subsystem Viewport`}
               sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals"
               onLoad={(e) => {
+                const frameEl = e.currentTarget;
+                if (handleTransientErrorLoad(frameEl, targetUrl, useLiveUrl, scheduleTimer)) {
+                  return;
+                }
                 try {
-                  const doc = e.currentTarget.contentDocument;
-                  const win = e.currentTarget.contentWindow as any;
-                  const iframePath = win?.location?.pathname || '';
-                  const iframeSearch = win?.location?.search || '';
-                  if (
-                    iframePath.startsWith('/if/flow/default-authentication-flow') ||
-                    iframePath.startsWith('/flows/-/default/authentication') ||
-                    iframePath.startsWith('/if/flow/default-invalidation-flow') ||
-                    iframePath.startsWith('/flows/-/default/invalidation')
-                  ) {
-                    window.top?.location.reload();
+                  const doc = frameEl.contentDocument;
+                  const win = frameEl.contentWindow;
+                  if (win && redirectTopWindowOnIframeAuth(win)) {
                     return;
                   }
-                  if (
-                    doc &&
-                    win &&
-                    (key === 'telemetry' || key === 'trace') &&
-                    !iframeSearch.includes('error') &&
-                    !win.__brainsosLangfuseSsoClicked
-                  ) {
-                    let tries = 0;
-                    const tryClickSso = () => {
-                      tries += 1;
-                      try {
-                        const curDoc = e.currentTarget?.contentDocument || doc;
-                        const curWin = (e.currentTarget?.contentWindow as any) || win;
-                        const curPath = curWin?.location?.pathname || '';
-                        const curSearch = curWin?.location?.search || '';
-                        if (curSearch.includes('error') || curWin?.__brainsosLangfuseSsoClicked) {
-                          return;
-                        }
-                        if (curPath.startsWith('/auth/sign-in')) {
-                          const btns = Array.from(curDoc.querySelectorAll('button')) as HTMLButtonElement[];
-                          const ssoBtn = btns.find((b) => /brainsOS SSO|Authentik|SSO/i.test(b.textContent || ''));
-                          if (ssoBtn && !ssoBtn.disabled) {
-                            curWin.__brainsosLangfuseSsoClicked = true;
-                            ssoBtn.click();
-                            return;
-                          }
-                        }
-                        if (tries < 30) {
-                          curWin.setTimeout(tryClickSso, 200);
-                        }
-                      } catch {}
-                    };
-                    win.setTimeout(tryClickSso, 200);
-                  }
+                  const iframeSearch = win?.location?.search || '';
+                  scheduleLangfuseSsoClick(frameEl, key, iframeSearch, scheduleTimer);
                   if (doc) {
-                    doc.documentElement.classList.add('dark');
-                    doc.documentElement.setAttribute('data-theme', 'dark');
-                    doc.documentElement.style.colorScheme = 'dark';
-                    doc.body?.classList.add('dark');
+                    applyIframeDarkTheme(doc);
                   }
-                  if (doc && win && (key === 'mail' || key === 'comms') && !win.__brainsosMailtoBound) {
-                    win.__brainsosMailtoBound = true;
-                    doc.addEventListener(
-                      'click',
-                      (ev: MouseEvent) => {
-                        const target = ev.target as HTMLElement | null;
-                        const link = target?.closest
-                          ? (target.closest('a[href^="mailto:"], a[href^="MAILTO:"]') as HTMLAnchorElement | null)
-                          : null;
-                        if (!link) return;
-                        const href = link.getAttribute('href');
-                        if (!href || !/^mailto:/i.test(href)) return;
-
-                        link.removeAttribute('target');
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        if (typeof ev.stopImmediatePropagation === 'function') {
-                          ev.stopImmediatePropagation();
-                        }
-
-                        const synthEvent = {
-                          target: link,
-                          currentTarget: link,
-                          stopPropagation: () => {},
-                          preventDefault: () => {},
-                        };
-
-                        if (win.$messageController && typeof win.$messageController.newMessage === 'function') {
-                          win.$messageController.newMessage(synthEvent, href);
-                          return;
-                        }
-
-                        const mbCtrl = win.$mailboxController;
-                        if (mbCtrl?.account?.$newMessage && win.angular) {
-                          const bodyEl = win.angular.element(doc.body);
-                          const injector = bodyEl.injector?.();
-                          const scope = bodyEl.scope?.();
-                          if (injector) {
-                            const $mdDialog = injector.get('$mdDialog');
-                            const $q = injector.get('$q');
-                            mbCtrl.account.$newMessage({ mailto: href }).then((message: any) => {
-                              const onCompleteDeferred = $q.defer();
-                              $mdDialog.show({
-                                parent: bodyEl,
-                                targetEvent: ev,
-                                clickOutsideToClose: false,
-                                escapeToClose: false,
-                                templateUrl: 'UIxMailEditor',
-                                controller: 'MessageEditorController',
-                                controllerAs: 'editor',
-                                onComplete: (_s: any, el: any) => onCompleteDeferred.resolve(el),
-                                locals: {
-                                  stateParent: scope,
-                                  stateAccount: mbCtrl.account,
-                                  stateMessage: message,
-                                  onCompletePromise: () => onCompleteDeferred.promise,
-                                },
-                              });
-                            });
-                          }
-                        }
-                      },
-                      true
-                    );
+                  if (doc && win) {
+                    bindSogoMailtoHandler(doc, win, key);
                   }
-                } catch {}
+                } catch (err: unknown) {
+                  console.debug('[ViewportFrame] Cross-origin or detached iframe skipped during onLoad:', err);
+                }
               }}
               src={useLiveUrl ? targetUrl : undefined}
               srcDoc={

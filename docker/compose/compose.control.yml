@@ -117,7 +117,9 @@ services:
       start_period: 15s
 
   # Minimal Zero-Secret Read-Only L7 Sandbox Inference & OTLP Gateway (#406 HIGH-4)
-  # Mediates brainsos-sandbox-net (and warm runners on brainsos-internal-net) -> litellm:4000 / lens:4318
+  # Mediates brainsos-sandbox-net (and warm runners on brainsos-internal-net) -> litellm:4000 / lens:4318.
+  # Docker DNS aliases (`litellm`, `lens`) route agent traffic to this Caddy gateway (65532:65532,
+  # read_only: true, zero secrets) so /key/*, /ui/*, and DB routes fail closed with HTTP 403.
   sandbox-gateway:
     image: caddy@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
     container_name: brainsos-sandbox-gateway

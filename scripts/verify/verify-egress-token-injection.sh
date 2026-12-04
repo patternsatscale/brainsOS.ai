@@ -16,17 +16,31 @@
 
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'; BLUE='\033[0;34m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BOLD='\033[1m'; NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+fi
 
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+_COMPOSE_ENV_HELPER="${SCRIPT_DIR}/helpers/compose_env.sh"
+if [ -f "${_COMPOSE_ENV_HELPER}" ]; then
+  # shellcheck source=helpers/compose_env.sh
+  source "${_COMPOSE_ENV_HELPER}"
+else
+  TMP_COMPOSE_ENV=""
+  COMPOSE_ENV_ARGS=()
+  brainsos_prepare_compose_env_args() { :; }
+  brainsos_cleanup_compose_env() { :; }
+fi
 
 DRY_RUN=false
 LIVE_MODE="auto"
@@ -52,20 +66,6 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-fi
 
 cd "${REPO_ROOT}"
 
@@ -105,8 +105,10 @@ if [ ! -f "${REPO_ROOT}/config/default_settings/runners.yaml" ]; then
 fi
 log_success "Fleet & runner manifests verified."
 
-docker compose config -q
-docker compose -f docker-compose.yml -f docker/compose/compose.appliance.yml config -q
+brainsos_prepare_compose_env_args "${REPO_ROOT}"
+trap brainsos_cleanup_compose_env EXIT
+docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} config -q
+docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} -f docker-compose.yml -f docker/compose/compose.appliance.yml config -q
 log_success "Docker Compose base & appliance topologies validated."
 
 "${PYTHON_BIN}" - << 'EOF'
@@ -146,7 +148,16 @@ for required_proxy_env in (
     if not any(item.startswith(required_proxy_env) for item in proxy_env):
         raise SystemExit(f"tool-egress-proxy missing '{required_proxy_env}' env wiring")
 
-for runner_name in ("runner-hermes", "runner-openai", "runner-claude"):
+# Why: Each warm runner embeds its own role (`hermes`, `openai`, `claude`) and
+# RUNNER_AUTH_TOKEN into HTTP_PROXY/HTTPS_PROXY via Compose parameter expansion
+# so OpenBaoEgressAddon authenticates per-runner Proxy-Authorization headers
+# without ever exposing raw upstream API keys or GitHub PATs inside containers.
+runner_roles = {
+    "runner-hermes": "hermes",
+    "runner-openai": "openai",
+    "runner-claude": "claude",
+}
+for runner_name, role in runner_roles.items():
     rsvc = services.get(runner_name)
     if not rsvc:
         raise SystemExit(f"Missing runner service '{runner_name}' in compose.agents.yml")
@@ -155,8 +166,18 @@ for runner_name in ("runner-hermes", "runner-openai", "runner-claude"):
         for item in env_items:
             if item.startswith(forbidden):
                 raise SystemExit(f"Forbidden ambient secret '{item}' found in {runner_name}")
-    if "HTTPS_PROXY=http://brainsos-net-egress-proxy:8082" not in env_items:
-        raise SystemExit(f"Missing HTTPS_PROXY=http://brainsos-net-egress-proxy:8082 in {runner_name}")
+    expected_https = (
+        f"HTTPS_PROXY=http://${{RUNNER_AUTH_TOKEN:+{role}:${{RUNNER_AUTH_TOKEN}}@}}"
+        "brainsos-net-egress-proxy:8082"
+    )
+    expected_http = (
+        f"HTTP_PROXY=http://${{RUNNER_AUTH_TOKEN:+{role}:${{RUNNER_AUTH_TOKEN}}@}}"
+        "brainsos-net-egress-proxy:8082"
+    )
+    if expected_https not in env_items or expected_http not in env_items:
+        raise SystemExit(
+            f"Missing per-role proxy URLs in {runner_name}: expected {expected_https!r} and {expected_http!r}"
+        )
     if runner_name == "runner-hermes" and not any("in-transit-openbao-managed" in item for item in env_items):
         raise SystemExit("Missing in-transit-openbao-managed placeholder env in runner-hermes")
 

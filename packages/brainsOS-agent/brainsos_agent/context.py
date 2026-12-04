@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import re
 from pathlib import Path
 
 from brainsos_mail.models import ParsedInboundEmail
 
 from brainsos_agent.models import AgentProfile
-from brainsos_agent.souls import resolve_soul  # noqa: F401
+
+logger = logging.getLogger("brainsos_agent.context")
 
 
 def sanitize_thread_filename(thread_id: str) -> str:
@@ -44,7 +46,8 @@ class ContextAssembler:
 
         try:
             content = file_path.read_text(encoding="utf-8")
-        except Exception:
+        except Exception as e:
+            logger.warning("Failed to read OKF thread file %s: %s", file_path, e)
             return []
 
         lines = content.split("\n")
@@ -62,7 +65,8 @@ class ContextAssembler:
                 continue
             try:
                 record = json.loads(line)
-            except Exception:
+            except Exception as e:
+                logger.debug("Skipping malformed OKF JSONL line in %s: %s", file_path, e)
                 continue
             if not isinstance(record, dict):
                 continue
@@ -89,7 +93,9 @@ class ContextAssembler:
 
         clean_text = content.strip()
         if not file_path.exists():
-            # Initialize with OKF YAML frontmatter (JSON-escaped metadata prevents newline/YAML injection)
+            # JSON-escape frontmatter and JSONL entries with ensure_ascii=True so untrusted
+            # email subjects/bodies containing '\n---', Markdown headings, or Unicode line
+            # separators (\u2028/\u2029) cannot split a line and forge extra conversation turns.
             frontmatter = (
                 "---\n"
                 f"thread_id: {json.dumps(thread_id, ensure_ascii=True)}\n"

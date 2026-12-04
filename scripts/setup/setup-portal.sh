@@ -7,28 +7,30 @@
 # Rule 8: Idempotent and script-driven.
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
-fail_check() {
-  log_error "$*"
-  exit 1
-}
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback: test_rc7_coldboot_regressions.py copies setup-portal.sh alone into tmp_path.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  fail_check()  { log_error "$*"; exit 1; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 cd "${REPO_ROOT}"
 
 # Precondition: Rule 13
@@ -36,6 +38,7 @@ if [ ! -f .env ]; then
   fail_check "Execution precondition failed: No .env file present in repository root."
 fi
 
+# set -a exports sourced variables so child commands (npm, docker exec) inherit them.
 set -a
 . ./.env
 set +a
@@ -149,6 +152,7 @@ if [ -n "${AUTH_SERVER_C}" ]; then
     -e AK_OPENBAO_CLIENT_SECRET="${AUTH_OPENBAO_CLIENT_SECRET:-}" \
     "${AUTH_SERVER_C}" ak shell -c '
 import os
+import re
 from authentik.outposts.models import Outpost
 from authentik.providers.proxy.models import ProxyProvider
 from authentik.core.models import Application, User
@@ -175,7 +179,9 @@ for o in Outpost.objects.all():
 for p in ProxyProvider.objects.all():
     p.external_host = f"https://{domain}"
     p.cookie_domain = cookie_dom
-    p.redirect_uris = "\n".join([
+    # Authentik matches proxy redirect URIs as regex: escape them (same as reload-env.sh),
+    # otherwise the literal "?" never matches and the Portal login fails with "Redirect URI Error".
+    p.redirect_uris = "\n".join(re.escape(u) for u in [
         f"https://{domain}/outpost.goauthentik.io/callback?X-authentik-auth-callback=true",
         f"https://{domain}?X-authentik-auth-callback=true",
         "https://local.brainsos.ai/outpost.goauthentik.io/callback?X-authentik-auth-callback=true",

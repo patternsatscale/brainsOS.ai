@@ -10,22 +10,23 @@
 
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback for standalone shutil.copy2 test fixtures (test_ticket407_hardening.py).
+  GREEN='\033[0;32m'; BLUE='\033[0;34m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "${REPO_ROOT}" ]; then
+    REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
@@ -50,11 +51,11 @@ log_success "Shell syntax validation passed."
 # ------------------------------------------------------------------------------
 log_info "2. Testing ${HARDEN_SCRIPT} --dry-run..."
 DRY_RUN_OUTPUT="$("${HARDEN_SCRIPT}" --dry-run)"
-if echo "${DRY_RUN_OUTPUT}" | grep -q "Appliance host perimeter hardening"; then
+if printf '%s\n' "${DRY_RUN_OUTPUT}" | grep -q "Appliance host perimeter hardening"; then
   log_success "harden-host.sh --dry-run executed successfully."
 else
   log_error "harden-host.sh --dry-run did not complete as expected:"
-  echo "${DRY_RUN_OUTPUT}"
+  printf '%s\n' "${DRY_RUN_OUTPUT}" >&2
   exit 1
 fi
 
@@ -62,37 +63,52 @@ fi
 # Test 3: Docker Compose appliance overlay configuration validation
 # ------------------------------------------------------------------------------
 log_info "3. Validating Docker Compose appliance overlay configuration..."
-TMP_COMPOSE_ENV=""
+_COMPOSE_ENV_HELPER="${SCRIPT_DIR}/helpers/compose_env.sh"
+if [ -f "${_COMPOSE_ENV_HELPER}" ]; then
+  # shellcheck source=helpers/compose_env.sh
+  source "${_COMPOSE_ENV_HELPER}"
+else
+  # Inline fallback for standalone shutil.copy2 fixtures lacking scripts/verify/helpers/.
+  TMP_COMPOSE_ENV=""
+  COMPOSE_ENV_ARGS=()
+  brainsos_prepare_compose_env_args() {
+    local repo_root="$1"
+    TMP_COMPOSE_ENV=""
+    COMPOSE_ENV_ARGS=()
+    if [ ! -f "${repo_root}/.env" ] && [ -f "${repo_root}/.env.example" ]; then
+      TMP_COMPOSE_ENV="$(mktemp)"
+      local _line _k _v
+      while IFS= read -r _line || [ -n "${_line}" ]; do
+        case "${_line}" in
+          ""|\#*) continue ;;
+          *=*)
+            _k="${_line%%=*}"; _v="${_line#*=}"
+            _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"
+            [ -z "${_v}" ] && _v="verify-dummy-${_k}"
+            printf '%s=%s\n' "${_k}" "${_v}" >> "${TMP_COMPOSE_ENV}"
+            ;;
+        esac
+      done < "${repo_root}/.env.example"
+      COMPOSE_ENV_ARGS=("--env-file" "${TMP_COMPOSE_ENV}")
+    fi
+  }
+  brainsos_cleanup_compose_env() {
+    if [ -n "${TMP_COMPOSE_ENV:-}" ] && [ -f "${TMP_COMPOSE_ENV}" ]; then rm -f "${TMP_COMPOSE_ENV}"; fi
+  }
+fi
+
 TMP_OPENBAO_CA=""
 cleanup_tmp_files() {
-  if [ -n "${TMP_COMPOSE_ENV}" ] && [ -f "${TMP_COMPOSE_ENV}" ]; then
-    rm -f "${TMP_COMPOSE_ENV}"
-  fi
+  brainsos_cleanup_compose_env
   if [ -n "${TMP_OPENBAO_CA}" ] && [ -f "${TMP_OPENBAO_CA}" ]; then
     rm -f "${TMP_OPENBAO_CA}"
   fi
 }
 trap cleanup_tmp_files EXIT
 
-COMPOSE_ENV_ARGS=()
-if [ ! -f "${REPO_ROOT}/.env" ] && [ -f "${REPO_ROOT}/.env.example" ]; then
-  TMP_COMPOSE_ENV="$(mktemp)"
-  while IFS= read -r _line || [ -n "${_line}" ]; do
-    case "${_line}" in
-      ""|\#*) continue ;;
-      *=*)
-        _k="${_line%%=*}"
-        _v="${_line#*=}"
-        _k="${_k#"${_k%%[![:space:]]*}"}"
-        _k="${_k%"${_k##*[![:space:]]}"}"
-        [ -z "${_v}" ] && _v="verify-dummy-${_k}"
-        printf '%s=%s\n' "${_k}" "${_v}" >> "${TMP_COMPOSE_ENV}"
-        ;;
-    esac
-  done < "${REPO_ROOT}/.env.example"
-  COMPOSE_ENV_ARGS=("--env-file" "${TMP_COMPOSE_ENV}")
-fi
-COMPOSE_CONFIG="$(docker compose "${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"}" -f docker-compose.yml -f docker/compose/compose.appliance.yml config)"
+brainsos_prepare_compose_env_args "${REPO_ROOT}"
+# Why: `${ARR[@]+"${ARR[@]}"}` prevents Bash 3.2 `set -u` unbound-variable errors when ARR is empty.
+COMPOSE_CONFIG="$(docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} -f docker-compose.yml -f docker/compose/compose.appliance.yml config)"
 log_success "Docker compose config successfully merged base and appliance overlay."
 
 log_info "Checking published ports in merged compose configuration..."
@@ -140,10 +156,10 @@ if [ ! -s "${OPENBAO_CA_HOST}" ]; then
 fi
 
 log_info "4. Validating Caddyfile and Caddyfile.appliance syntax..."
-if docker compose "${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"}" ps --services --filter "status=running" | grep -qw caddy && docker compose "${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"}" exec -T caddy test -f /etc/ssl/openbao/ca.crt 2>/dev/null; then
+if docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} ps --services --filter "status=running" | grep -qw caddy && docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} exec -T caddy test -f /etc/ssl/openbao/ca.crt 2>/dev/null; then
   # Validate using running caddy container
-  docker compose "${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"}" exec -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-  docker compose "${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"}" exec -T caddy caddy validate --config /etc/caddy/Caddyfile.appliance --adapter caddyfile
+  docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} exec -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+  docker compose ${COMPOSE_ENV_ARGS[@]+"${COMPOSE_ENV_ARGS[@]}"} exec -T caddy caddy validate --config /etc/caddy/Caddyfile.appliance --adapter caddyfile
   log_success "Caddyfile & Caddyfile.appliance validated successfully inside running caddy container."
 else
   # Validate using standalone caddy container with OpenBao CA mounted
@@ -216,14 +232,18 @@ fi
 
 # 6D. Verify Caddyfile.appliance syntax across all TLS modes
 for mode in internal acme route53; do
-  docker run --rm \
+  if ! CADDY_VAL_OUT="$(docker run --rm \
     -e BRAINSOS_TLS_MODE="${mode}" \
     -e ACME_EMAIL="ops@example.com" \
     -e BRAINSOS_DOMAIN="test.brainsos.ai" \
     -e BRAINSOS_IP_SITES="127.0.0.1" \
     -v "${REPO_ROOT}/config/caddy:/etc/caddy:ro" \
     -v "${OPENBAO_CA_HOST}:/etc/ssl/openbao/ca.crt:ro" \
-    --entrypoint caddy brainsos-caddy:latest validate --config /etc/caddy/Caddyfile.appliance --adapter caddyfile >/dev/null 2>&1
+    --entrypoint caddy brainsos-caddy:latest validate --config /etc/caddy/Caddyfile.appliance --adapter caddyfile 2>&1)"; then
+    log_error "Caddyfile.appliance validation failed for TLS mode '${mode}':"
+    printf '%s\n' "${CADDY_VAL_OUT}" >&2
+    exit 1
+  fi
 done
 log_success "Caddyfile.appliance successfully validated for all TLS modes (internal, acme, route53)."
 

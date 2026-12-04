@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sqlite3
@@ -31,7 +32,8 @@ class SQLiteQueueBackend(QueueBackend):
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         target_path = str(db_path) if db_path is not None else get_default_queue_db_path()
-        # Enforce Rule 1 Memory Plane Purity
+        # Rule 1 invariant: /memories is strictly for human-auditable Markdown notes,
+        # never binary SQLite databases.
         resolved = Path(target_path).resolve()
         path_str = str(resolved)
         if "/memories" in path_str or "agent_memories" in path_str:
@@ -54,7 +56,9 @@ class SQLiteQueueBackend(QueueBackend):
         return conn
 
     def _init_db(self) -> None:
-        with self._get_connection() as conn:
+        # Note: `with sqlite3.Connection:` only commits/rolls back transactions without
+        # closing the OS file descriptor; contextlib.closing() guarantees deterministic close.
+        with contextlib.closing(self._get_connection()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -75,7 +79,8 @@ class SQLiteQueueBackend(QueueBackend):
                 )
                 """
             )
-            # Automatic schema migration for existing databases
+            # Additive schema migration: inspect existing columns via PRAGMA table_info
+            # so older queue databases gain lease/partition columns without losing tasks.
             cursor = conn.execute("PRAGMA table_info(tasks)")
             existing_cols = {col["name"] for col in cursor.fetchall()}
             if "partition_key" not in existing_cols:
@@ -93,6 +98,10 @@ class SQLiteQueueBackend(QueueBackend):
         if queue_name not in self._notify_events:
             self._notify_events[queue_name] = asyncio.Event()
         return self._notify_events[queue_name]
+
+    def notify(self, queue_name: str) -> None:
+        """Signal waiting workers that a task in queue_name may be ready."""
+        self._get_event(queue_name).set()
 
     def _row_to_task(self, row: sqlite3.Row) -> Task:
         row_keys = row.keys()
@@ -115,7 +124,7 @@ class SQLiteQueueBackend(QueueBackend):
 
     async def enqueue(self, task: Task) -> Task:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.execute(
                     """
                     INSERT INTO tasks (
@@ -142,8 +151,7 @@ class SQLiteQueueBackend(QueueBackend):
                     ),
                 )
                 conn.commit()
-            event = self._get_event(task.queue)
-            event.set()
+            self.notify(task.queue)
         return task
 
     async def dequeue(self, queue_name: str) -> Task | None:
@@ -160,12 +168,17 @@ class SQLiteQueueBackend(QueueBackend):
             now = time.time()
             active_cutoff = now - lease_timeout_sec
 
-            with self._get_connection() as conn:
-                # Begin immediate transaction to guarantee atomic conditional checkout
+            with contextlib.closing(self._get_connection()) as conn:
+                # Why BEGIN IMMEDIATE: SQLite's default DEFERRED transaction only takes a
+                # write lock on the first INSERT/UPDATE, which would let two connections
+                # SELECT the same queued row before either marks it 'processing' (a classic
+                # check-then-act race). BEGIN IMMEDIATE grabs the write lock up front so
+                # lease reclamation, partition filtering, and checkout are strictly atomic.
                 conn.isolation_level = None
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    # 1. Automatically reclaim partition locks if locked_at exceeds lease_timeout_sec
+                    # 1. Reclaim expired leases (locked_at <= active_cutoff) so a crashed
+                    # worker cannot permanently wedge a thread partition.
                     conn.execute(
                         """
                         UPDATE tasks
@@ -181,8 +194,8 @@ class SQLiteQueueBackend(QueueBackend):
                         (active_cutoff,),
                     )
 
-                    # 2. Query for oldest queued/failed task whose partition_key is either NULL
-                    # OR does not exist in any active processing task with locked_at > active_cutoff
+                    # 2. Partition serialization: partition_key NOT IN (...) ensures replies
+                    # in the same thread run one at a time while independent threads run concurrently.
                     query = """
                         SELECT * FROM tasks
                         WHERE status IN ('queued', 'failed')
@@ -237,7 +250,7 @@ class SQLiteQueueBackend(QueueBackend):
 
     async def peek(self, queue_name: str) -> Task | None:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 cursor = conn.execute(
                     """
                     SELECT * FROM tasks
@@ -252,7 +265,7 @@ class SQLiteQueueBackend(QueueBackend):
 
     async def update_task(self, task: Task) -> Task:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.execute(
                     """
                     UPDATE tasks SET
@@ -282,14 +295,13 @@ class SQLiteQueueBackend(QueueBackend):
                 )
                 conn.commit()
             # Notify waiting workers on any state transition so released partitions can be scheduled
-            event = self._get_event(task.queue)
-            event.set()
+            self.notify(task.queue)
         return task
 
     async def heartbeat(self, task_id: str) -> None:
         """Refresh locked_at for a PROCESSING task so its lease is not reclaimed mid-run."""
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.execute(
                     "UPDATE tasks SET locked_at = ? WHERE id = ? AND status = 'processing'",
                     (time.time(), task_id),
@@ -298,14 +310,14 @@ class SQLiteQueueBackend(QueueBackend):
 
     async def get_task(self, task_id: str) -> Task | None:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 cursor = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
                 row = cursor.fetchone()
                 return self._row_to_task(row) if row else None
 
     async def size(self, queue_name: str, status: TaskStatus | None = None) -> int:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 if status is None:
                     cursor = conn.execute("SELECT COUNT(*) FROM tasks WHERE queue = ?", (queue_name,))
                 else:
@@ -317,7 +329,7 @@ class SQLiteQueueBackend(QueueBackend):
 
     async def list_tasks(self, queue_name: str, status: TaskStatus | None = None) -> list[Task]:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 if status is None:
                     cursor = conn.execute("SELECT * FROM tasks WHERE queue = ? ORDER BY created_at ASC", (queue_name,))
                 else:
@@ -329,7 +341,7 @@ class SQLiteQueueBackend(QueueBackend):
 
     async def clear(self, queue_name: str | None = None) -> None:
         async with self._lock:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 if queue_name is None:
                     conn.execute("DELETE FROM tasks")
                     for event in self._notify_events.values():

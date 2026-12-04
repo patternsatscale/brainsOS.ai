@@ -4,35 +4,39 @@
 # Provisions local .env, runtime data storage directories, and Python dependencies.
 # ==============================================================================
 
+# -e: abort on error, -u: treat unset variables as errors, -o pipefail: catch pipeline failures.
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${BRAINSOS_REPO_ROOT:-}"
-if [ -z "${REPO_ROOT}" ]; then
-  REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-fi
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback for standalone shutil.copy2 test sandboxes lacking scripts/lib/.
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 
 cd "${REPO_ROOT}"
@@ -97,11 +101,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --mount-root)
-      MOUNT_ROOT="$2"
+      MOUNT_ROOT="${2:?--mount-root requires a path}"
       shift 2
       ;;
     --data-dir)
-      CUSTOM_DATA_DIR="$2"
+      CUSTOM_DATA_DIR="${2:?--data-dir requires a path}"
       shift 2
       ;;
     -h|--help)
@@ -129,50 +133,48 @@ if [ -n "${MOUNT_ROOT}" ] && [ -z "${CUSTOM_DATA_DIR}" ] && [ -z "${BRAINSOS_DAT
   CUSTOM_DATA_DIR="${MOUNT_ROOT}/data"
 fi
 
+# Seed a missing .env either via generate-env.sh (random cryptographic secrets)
+# or by copying .env.example with strict 0600 permissions.
+seed_env_file() {
+  local dest_env="$1"
+  if [ -f "${GENERATE_ENV_SH}" ] && command -v python3 >/dev/null 2>&1; then
+    log_info "No .env found at ${dest_env}. Generating secure credentials and configuration..."
+    local gen_args=(--defaults --no-rebuild)
+    if [ -n "${CUSTOM_DATA_DIR}" ]; then
+      gen_args+=(--data-dir "${CUSTOM_DATA_DIR}")
+    fi
+    BRAINSOS_ENV_FILE="${dest_env}" "${GENERATE_ENV_SH}" "${gen_args[@]}"
+    log_success "Generated secure ${dest_env}"
+  elif [ -f "${REPO_ROOT}/.env.example" ]; then
+    log_info "Creating ${dest_env} from .env.example..."
+    cp "${REPO_ROOT}/.env.example" "${dest_env}"
+    chmod 600 "${dest_env}"
+    if [ -n "${CUSTOM_DATA_DIR}" ]; then
+      "${ENV_UPSERT_SH}" --file "${dest_env}" "BRAINSOS_DATA_DIR=${CUSTOM_DATA_DIR}"
+    fi
+    log_success "Created ${dest_env}"
+  else
+    log_error "No .env.example found! Cannot generate ${dest_env}."
+    exit 1
+  fi
+}
+
 # 1. Environment Configuration (.env)
 if [ -n "${MOUNT_ROOT}" ]; then
   mkdir -p "${MOUNT_ROOT}"
   if [ ! -f "${MOUNT_ROOT}/.env" ]; then
-    if [ -f "${GENERATE_ENV_SH}" ] && command -v python3 >/dev/null 2>&1; then
-      log_info "No .env found on mounted volume (${MOUNT_ROOT}). Generating secure credentials..."
-      BRAINSOS_ENV_FILE="${MOUNT_ROOT}/.env" "${GENERATE_ENV_SH}" --defaults --no-rebuild ${CUSTOM_DATA_DIR:+--data-dir "${CUSTOM_DATA_DIR}"}
-      log_success "Generated secure ${MOUNT_ROOT}/.env"
-    elif [ -f "${REPO_ROOT}/.env.example" ]; then
-      log_info "Creating ${MOUNT_ROOT}/.env from .env.example..."
-      cp "${REPO_ROOT}/.env.example" "${MOUNT_ROOT}/.env"
-      chmod 600 "${MOUNT_ROOT}/.env"
-      if [ -n "${CUSTOM_DATA_DIR}" ]; then
-        "${ENV_UPSERT_SH}" --file "${MOUNT_ROOT}/.env" "BRAINSOS_DATA_DIR=${CUSTOM_DATA_DIR}"
-      fi
-      log_success "Created ${MOUNT_ROOT}/.env"
-    else
-      log_error "No .env.example found! Cannot generate ${MOUNT_ROOT}/.env."
-      exit 1
-    fi
+    seed_env_file "${MOUNT_ROOT}/.env"
   fi
+  # Symlink repo .env to the persistent EBS mount so secrets survive instance replacement.
   ln -sfn "${MOUNT_ROOT}/.env" "${REPO_ROOT}/.env"
 fi
 
 if [ ! -f "${REPO_ROOT}/.env" ]; then
-  if [ -f "${GENERATE_ENV_SH}" ] && command -v python3 >/dev/null 2>&1; then
-    log_info "No .env found. Generating secure credentials and configuration..."
-    "${GENERATE_ENV_SH}" --defaults --no-rebuild ${CUSTOM_DATA_DIR:+--data-dir "${CUSTOM_DATA_DIR}"}
-    log_success "Generated secure ${REPO_ROOT}/.env"
-  elif [ -f "${REPO_ROOT}/.env.example" ]; then
-    log_info "Creating .env from .env.example..."
-    cp "${REPO_ROOT}/.env.example" "${REPO_ROOT}/.env"
-    chmod 600 "${REPO_ROOT}/.env"
-    if [ -n "${CUSTOM_DATA_DIR}" ]; then
-      "${ENV_UPSERT_SH}" --file "${REPO_ROOT}/.env" "BRAINSOS_DATA_DIR=${CUSTOM_DATA_DIR}"
-    fi
-    log_success "Created ${REPO_ROOT}/.env"
-  else
-    log_error "No .env.example found! Cannot generate .env."
-    exit 1
-  fi
+  seed_env_file "${REPO_ROOT}/.env"
 else
   log_info ".env already exists. Preserving existing configuration."
   if [ -n "${CUSTOM_DATA_DIR}" ]; then
+    # Always update via env-upsert.sh rather than sed -i so an EBS symlink is never replaced.
     "${ENV_UPSERT_SH}" --file "${REPO_ROOT}/.env" "BRAINSOS_DATA_DIR=${CUSTOM_DATA_DIR}"
     log_info "Updated BRAINSOS_DATA_DIR in .env to ${CUSTOM_DATA_DIR}"
   fi
@@ -181,6 +183,7 @@ fi
 # Load active .env to read BRAINSOS_DATA_DIR if not already provided in environment
 _EXPLICIT_DATA_DIR="${BRAINSOS_DATA_DIR:-${CUSTOM_DATA_DIR:-}}"
 if [ -f "${REPO_ROOT}/.env" ]; then
+  # set -a exports sourced variables so child commands (docker compose, python3) inherit them.
   set -a
   . "${REPO_ROOT}/.env"
   set +a
@@ -416,11 +419,24 @@ if [ -f "${REPO_ROOT}/scripts/setup/setup-langfuse.sh" ]; then
 fi
 
 # 3. Python Virtual Environment & Packages
+DEV_PIP_PACKAGES=(
+  pytest pytest-asyncio ruff mypy tiktoken
+  "websockets>=12.0" "mcp<2" "langfuse>=4.7.0,<5.0.0"
+  "opentelemetry-api" "opentelemetry-sdk" "opentelemetry-exporter-otlp"
+)
+
+collect_editable_pkg_args() {
+  pkg_args=()
+  for pkg in "${REPO_ROOT}/packages/"*/; do
+    if [ -f "${pkg}/pyproject.toml" ]; then
+      pkg_args+=("-e" "${pkg}")
+    fi
+  done
+}
+
 if [ "${SKIP_VENV}" = "true" ]; then
   log_info "Skipping Python virtual environment bootstrap (--skip-venv)."
 elif [ "${BRAINSOS_APPLIANCE:-false}" = "true" ] && [ -x "${REPO_ROOT}/.venv/bin/python" ] && ! command -v uv >/dev/null 2>&1; then
-  log_info "Pre-built appliance Python virtual environment detected at ${REPO_ROOT}/.venv; skipping package re-installation."
-elif [ "${BRAINSOS_APPLIANCE:-false}" = "true" ] && [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
   log_info "Pre-built appliance Python virtual environment detected at ${REPO_ROOT}/.venv; skipping package re-installation."
 elif command -v uv >/dev/null 2>&1; then
   log_info "Found 'uv' package manager."
@@ -430,13 +446,8 @@ elif command -v uv >/dev/null 2>&1; then
   fi
 
   log_info "Installing dev tooling and brainsOS packages in editable mode..."
-  uv pip install --python "${REPO_ROOT}/.venv/bin/python" pytest pytest-asyncio ruff mypy tiktoken "websockets>=12.0" "mcp<2" "langfuse>=4.7.0,<5.0.0" "opentelemetry-api" "opentelemetry-sdk" "opentelemetry-exporter-otlp"
-  pkg_args=()
-  for pkg in "${REPO_ROOT}/packages/"*/; do
-    if [ -f "${pkg}/pyproject.toml" ]; then
-      pkg_args+=("-e" "${pkg}")
-    fi
-  done
+  uv pip install --python "${REPO_ROOT}/.venv/bin/python" "${DEV_PIP_PACKAGES[@]}"
+  collect_editable_pkg_args
   if [ ${#pkg_args[@]} -gt 0 ]; then
     uv pip install "${pkg_args[@]}" --python "${REPO_ROOT}/.venv/bin/python"
   fi
@@ -450,13 +461,8 @@ elif command -v python3 >/dev/null 2>&1; then
   fi
 
   log_info "Installing dev tooling and brainsOS packages in editable mode..."
-  "${REPO_ROOT}/.venv/bin/pip" install --quiet pytest pytest-asyncio ruff mypy tiktoken "websockets>=12.0" "mcp<2" "langfuse>=4.7.0,<5.0.0" "opentelemetry-api" "opentelemetry-sdk" "opentelemetry-exporter-otlp"
-  pkg_args=()
-  for pkg in "${REPO_ROOT}/packages/"*/; do
-    if [ -f "${pkg}/pyproject.toml" ]; then
-      pkg_args+=("-e" "${pkg}")
-    fi
-  done
+  "${REPO_ROOT}/.venv/bin/pip" install --quiet "${DEV_PIP_PACKAGES[@]}"
+  collect_editable_pkg_args
   if [ ${#pkg_args[@]} -gt 0 ]; then
     "${REPO_ROOT}/.venv/bin/pip" install "${pkg_args[@]}" --quiet
   fi

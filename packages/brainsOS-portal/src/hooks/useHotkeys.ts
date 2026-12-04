@@ -23,21 +23,21 @@ export function useHotkeys({
 }: HotkeyOptions) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // ⌘K or ⌘B toggles drawer
+      // ⌘K or ⌘B toggles drawer; preventDefault stops the browser's built-in focus/bookmark shortcut.
       if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'b')) {
         e.preventDefault();
         onToggleDrawer();
         return;
       }
 
-      // ⌘U toggles Operator Profile Modal
+      // ⌘U toggles Operator Profile Modal (overrides browser "view source" on Ctrl+U).
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'u') {
         e.preventDefault();
         onToggleProfile?.();
         return;
       }
 
-      // Escape closes profile modal or drawer
+      // Escape priority: dismiss the top-most modal (profile) before dismissing the navigation drawer.
       if (e.key === 'Escape') {
         if (profileOpen) {
           e.preventDefault();
@@ -87,6 +87,7 @@ export function useHotkeys({
       }
     };
 
+    // Always pair addEventListener with removeEventListener in cleanup so re-renders never stack listeners.
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [

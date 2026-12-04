@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --ssh-port)
-      SSH_PORT="${2:-22}"
+      SSH_PORT="${2:?--ssh-port requires a port number}"
       shift 2
       ;;
     -h|--help)
@@ -148,6 +148,8 @@ if [ "${CHECK_MODE}" = true ]; then
       MAIL_BRIDGE_RE="${MAIL_BRIDGE//./\\.}"
       MAIL_SUBNET_RE="${MAIL_SUBNET//./\\.}"
       NON_BRIDGE_UFW_LINES="$(printf '%s\n' "${UFW_CLEAN}" | grep -vE "^[^#]*[[:space:]]on[[:space:]]+(${MAIL_BRIDGE_RE}|${INGRESS_BRIDGE_RE}|br-[^[:space:]]+|docker0|veth[^[:space:]]+)[[:space:]]" || true)"
+      # AWK parser walks each active ALLOW/LIMIT rule, skipping UFW table headers and interface prefixes,
+      # and expands port lists/ranges (lo:hi) to fail if internal ports 8000 or 8010 are exposed globally.
       DISALLOWED_PORT_ALLOWS="$(printf '%s\n' "${UFW_CLEAN}" \
         | awk '
           function port_hits_target(spec,    n, i, parts, k, bounds, lo, hi, p) {
@@ -413,6 +415,8 @@ fi
 
 # ------------------------------------------------------------------------------
 # 3. SSH Hardening (Zero Password Auth & Root Lockdown)
+#    Disables password/keyboard-interactive auth so operators connect via EC2
+#    keypair or AWS SSM; sshd -t validates syntax before reload to prevent lockouts.
 # ------------------------------------------------------------------------------
 log_info "Configuring SSH service hardening baseline..."
 
@@ -468,7 +472,7 @@ log_info "Configuring Docker daemon log rotation safeguards (/etc/docker/daemon.
 DOCKER_DIR="/etc/docker"
 DOCKER_CONF="${DOCKER_DIR}/daemon.json"
 
-# Python script to safely merge log-driver and log-opts into daemon.json
+# Single-quoted << 'EOF' prevents bash from expanding Python variables/quotes while sys.argv passes host args safely.
 python3 - "${DOCKER_CONF}" "${DOCKER_DIR}" "${DRY_RUN}" << 'EOF'
 import json
 import os
@@ -564,6 +568,8 @@ fi
 
 # ------------------------------------------------------------------------------
 # 6. Swapfile Safeguard (Prevents OOM on 4 GB RAM instances like t4g.medium)
+#    Skipped if any swap is already active; chmod 600 stops non-root reads of
+#    swapped memory pages, and /etc/fstab keeps the swapfile enabled across reboots.
 # ------------------------------------------------------------------------------
 SWAP_FILE="/swapfile"
 if [ "${DRY_RUN}" = true ]; then

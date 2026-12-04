@@ -14,32 +14,38 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${SCRIPT_DIR}/../lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  # Inline fallback preserves standalone execution if scripts/lib/ is omitted (e.g., isolated test copies).
+  BOLD="\033[1m"
+  GREEN="\033[0;32m"
+  BLUE="\033[0;34m"
+  YELLOW="\033[1;33m"
+  RED="\033[0;31m"
+  NC="\033[0m"
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)}"
+  if [ -z "${REPO_ROOT}" ]; then
+    _check_dir="${SCRIPT_DIR}"
+    while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
+      if [ -f "${_check_dir}/config/agents.yaml" ] || [ -f "${_check_dir}/config/default_settings/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
+        REPO_ROOT="${_check_dir}"
+        break
+      fi
+      _check_dir="$(dirname "${_check_dir}")"
+    done
+    [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  fi
 fi
 ENV_FILE="${REPO_ROOT}/.env"
-
-# Terminal formatting
-BOLD="\033[1m"
-GREEN="\033[0;32m"
-BLUE="\033[0;34m"
-YELLOW="\033[1;33m"
-RED="\033[0;31m"
-NC="\033[0m"
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
 # Parse arguments
 FORMAT_ENV=false
@@ -141,7 +147,8 @@ if [[ "${BRAINSOS_AUTO_PULL_ON_BOOT:-false}" =~ ^(true|1|yes)$ ]] && [ "${RELOAD
         fi
         log_success "Updated source tree to ${ACTIVE_GIT_BRANCH}@${REMOTE_SHA:0:12}; re-executing reload-env.sh..."
         export RELOAD_ENV_SKIP_PULL=true
-        exec "${REPO_ROOT}/scripts/control/reload-env.sh" "${URLS_ARGS[@]}" $([ "${SKIP_URLS}" = true ] && echo "--no-urls")
+        # Guard empty-array expansion (`${arr[@]+"${arr[@]}"}`) because Bash 3.2/4.3 treats empty arrays as unbound under `set -u`.
+        exec "${REPO_ROOT}/scripts/control/reload-env.sh" ${URLS_ARGS[@]+"${URLS_ARGS[@]}"} $([ "${SKIP_URLS}" = true ] && echo "--no-urls")
       else
         log_success "Source tree is already at latest ${ACTIVE_GIT_BRANCH}@${BEFORE_SHA:0:12}."
       fi
@@ -272,7 +279,7 @@ docker compose up -d litellm-db sogo-db authentik-db langfuse-db clickhouse redi
 
 for db in brainsos-control-litellm-db brainsos-app-sogo-db brainsos-app-auth-db brainsos-telemetry-langfuse-db; do
   if docker ps -q -f name="^${db}$" | grep -q .; then
-    for i in $(seq 1 15); do
+    for _ in $(seq 1 15); do
       if docker exec "${db}" pg_isready >/dev/null 2>&1; then
         break
       fi
@@ -362,7 +369,7 @@ sync_sogo_users() {
     -v akadmin_dom_uid="${akadmin_dom_uid}" \
     -v su_dom_uid="${su_dom_uid}" \
     -v op_email="operator@${mail_dom}" \
-    -v op_dom_uid="operator@${mail_dom}" <<'EOSQL' >/dev/null 2>&1 || true
+    -v op_dom_uid="operator@${mail_dom}" <<'EOSQL' >/dev/null 2>&1 || { log_warn "Could not synchronize SOGo fleet users in ${container}."; return 1; }
     CREATE TABLE IF NOT EXISTS sogo_users (
         c_uid VARCHAR(128) PRIMARY KEY,
         c_name VARCHAR(128) NOT NULL,
@@ -411,11 +418,12 @@ if [ -z "${CLICKHOUSE_PASSWORD:-}" ] || [ "${CLICKHOUSE_PASSWORD}" = "clickhouse
   export CLICKHOUSE_PASSWORD
 fi
 for _mail_key in ADMIN_MAIL_PASSWORD OPERATOR_MAIL_PASSWORD TERRASTELLA_MAIL_PASSWORD BAWTFORD_MAIL_PASSWORD MARVIN_MAIL_PASSWORD PING_MAIL_PASSWORD CLAUDE_MAIL_PASSWORD GPT_MAIL_PASSWORD; do
-  eval "_cur_mail_val=\"\${${_mail_key}:-}\""
+  # Bash indirect expansion (`${!name:-}`) + `export "${name}=${val}"` avoids `eval` injection risks.
+  _cur_mail_val="${!_mail_key:-}"
   if [ -z "${_cur_mail_val}" ] || [[ "${_cur_mail_val}" == *change_me* ]] || [[ "${_cur_mail_val}" == brainsos_* ]]; then
     _gen_mail_val="$(openssl rand -hex 16 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(16))')"
     "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${ENV_FILE}" "${_mail_key}=${_gen_mail_val}" >/dev/null 2>&1 || true
-    eval "export ${_mail_key}=\"\${_gen_mail_val}\""
+    export "${_mail_key}=${_gen_mail_val}"
   fi
 done
 
@@ -468,8 +476,11 @@ if [ -n "${SOGO_DB_CONTAINER}" ]; then
     fi
   fi
 
-  sync_sogo_users "${SOGO_DB_CONTAINER}" "${SOGO_DB_USER}" "${SOGO_DB_NAME}"
-  log_success "SOGo fleet accounts and passwords synchronized in sogo_users table."
+  if sync_sogo_users "${SOGO_DB_CONTAINER}" "${SOGO_DB_USER}" "${SOGO_DB_NAME}"; then
+    log_success "SOGo fleet accounts and passwords synchronized in sogo_users table."
+  else
+    log_warn "SOGo fleet user synchronization failed; continuing."
+  fi
 else
   log_info "SOGo database container is not running (skipping pre-up check)."
 fi
@@ -553,13 +564,8 @@ if [ -n "${EFFECTIVE_CODE_PASS}" ]; then
     OP_HASH=$(docker run --rm caddy:latest caddy hash-password --plaintext "${EFFECTIVE_CODE_PASS}" 2>/dev/null || true)
   fi
   if [ -n "${OP_HASH}" ]; then
-    if grep -q "^OPERATOR_PASSWORD_HASH=" "${ENV_FILE}"; then
-      sed -i.bak "s|^OPERATOR_PASSWORD_HASH=.*|OPERATOR_PASSWORD_HASH='${OP_HASH}'|" "${ENV_FILE}" && rm -f "${ENV_FILE}.bak"
-    elif grep -q "^# *OPERATOR_PASSWORD_HASH=" "${ENV_FILE}"; then
-      sed -i.bak "s|^# *OPERATOR_PASSWORD_HASH=.*|OPERATOR_PASSWORD_HASH='${OP_HASH}'|" "${ENV_FILE}" && rm -f "${ENV_FILE}.bak"
-    else
-      echo "OPERATOR_PASSWORD_HASH='${OP_HASH}'" >> "${ENV_FILE}"
-    fi
+    # Use locked env-upsert.sh so `$2a$` bcrypt fields are safely single-quoted without sed delimiter collisions.
+    "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${ENV_FILE}" "OPERATOR_PASSWORD_HASH=${OP_HASH}" >/dev/null 2>&1 || true
     export OPERATOR_PASSWORD_HASH="${OP_HASH}"
     log_success "Synchronized OPERATOR_PASSWORD_HASH with admin password for Caddy Basic Auth."
   fi
@@ -572,12 +578,12 @@ if [ -z "${SYSTEM_API_TOKEN:-}" ]; then
   export SYSTEM_API_TOKEN
 fi
 for _sec_key in CADDY_INGRESS_TOKEN GITEA_SECRET_KEY GITEA_INTERNAL_TOKEN TOOL_EGRESS_PROXY_SECRET AUTH_OPENBAO_CLIENT_SECRET AUTH_LITELLM_CLIENT_SECRET AUTH_LANGFUSE_CLIENT_SECRET; do
-  eval "_cur_sec_val=\"\${${_sec_key}:-}\""
+  _cur_sec_val="${!_sec_key:-}"
   if [ -z "${_cur_sec_val}" ] || [[ "${_cur_sec_val}" == brainsos_gitea_* ]] || [[ "${_cur_sec_val}" == tool_egress_proxy_secret* ]] || [[ "${_cur_sec_val}" == brainsos_openbao_secret* ]] || [[ "${_cur_sec_val}" == brainsos_litellm_secret* ]] || [[ "${_cur_sec_val}" == brainsos_langfuse_secret* ]] || [[ "${_cur_sec_val}" == auth_*_client_secret* ]] || [[ "${_cur_sec_val}" == *change_me* ]] || [[ "${_cur_sec_val}" == *change-me* ]]; then
     _gen_sec_val="$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(32))')"
     "${REPO_ROOT}/scripts/control/env-upsert.sh" --file "${ENV_FILE}" "${_sec_key}=${_gen_sec_val}" >/dev/null 2>&1 || true
     chmod 600 "${ENV_FILE}" 2>/dev/null || true
-    eval "export ${_sec_key}=\"\${_gen_sec_val}\""
+    export "${_sec_key}=${_gen_sec_val}"
   fi
 done
 if [ -z "${BRAINSOS_UNIT_NAME:-}" ]; then
@@ -676,7 +682,7 @@ SOGO_DB_CONTAINER="$(docker ps --format '{{.Names}}' | grep -E '^brainsos-(app-)
 if [ -n "${SOGO_DB_CONTAINER}" ]; then
   SOGO_DB_USER="${SOGO_DB_USER:-sogo}"
   SOGO_DB_NAME="${SOGO_DB_NAME:-sogo}"
-  sync_sogo_users "${SOGO_DB_CONTAINER}" "${SOGO_DB_USER}" "${SOGO_DB_NAME}"
+  sync_sogo_users "${SOGO_DB_CONTAINER}" "${SOGO_DB_USER}" "${SOGO_DB_NAME}" || log_warn "Post-up SOGo fleet user synchronization failed; continuing."
   docker exec -i "${SOGO_DB_CONTAINER}" psql -U "${SOGO_DB_USER}" -d "${SOGO_DB_NAME}" \
     -c "DELETE FROM sogo_user_profile WHERE c_defaults LIKE '%@brainsos.local%' OR c_defaults LIKE '%@local.brainsos.ai%';" >/dev/null 2>&1 || true
 fi
@@ -772,7 +778,6 @@ sys.exit(0 if Outpost.objects.filter(providers__isnull=False).exists() else 1)
   fi
 
   BREAKGLASS_ENABLED="${BRAINSOS_BREAKGLASS_ENABLED:-true}"
-  WIZARD_COMPLETED="${BRAINSOS_WIZARD_COMPLETED:-true}"
   USER_SUB="${BRAINSOS_USER_SUB:-}"
   OWNER_ONLY="${BRAINSOS_OWNER_ONLY:-true}"
   COGNITO_ENABLED="${AUTH_COGNITO_ENABLED:-false}"
@@ -786,7 +791,6 @@ sys.exit(0 if Outpost.objects.filter(providers__isnull=False).exists() else 1)
 
   docker exec -i \
     -e AK_BREAKGLASS_ENABLED="${BREAKGLASS_ENABLED}" \
-    -e AK_WIZARD_COMPLETED="${WIZARD_COMPLETED}" \
     -e AK_DETECTED_INSTANCE_ID="${DETECTED_INSTANCE_ID}" \
     -e AK_BREAKGLASS_EMAIL="${BREAKGLASS_ADMIN_EMAIL}" \
     -e AK_INSTANCE_PASS="${INSTANCE_ADMIN_PASS}" \
@@ -804,7 +808,6 @@ from authentik.core.models import User, Group
 
 admin_group = Group.objects.filter(name="authentik Admins").first()
 breakglass_enabled = os.environ.get("AK_BREAKGLASS_ENABLED", "true").strip().lower() not in ("false", "0", "no")
-wizard_completed = os.environ.get("AK_WIZARD_COMPLETED", "true").strip().lower() not in ("false", "0", "no")
 detected_iid = os.environ.get("AK_DETECTED_INSTANCE_ID", "").strip()
 su_user = os.environ.get("AK_SUPERUSER_USER", "").strip()
 su_name = os.environ.get("AK_SUPERUSER_NAME", "").strip() or su_user
@@ -881,7 +884,7 @@ op_u.is_active = True
 if admin_group:
     op_u.ak_groups.add(admin_group)
 op_u.save()
-' >/dev/null 2>&1 || true
+' >/dev/null 2>&1 || log_warn "Authentik user synchronization encountered a warning."
 
   # Always lock Linux OS 'admin' password authentication (#405 HIGH-3; SSH keys / SSM only)
   if [ "$(uname -s)" = "Linux" ] && command -v passwd >/dev/null 2>&1; then
@@ -1100,7 +1103,7 @@ else:
         existing_src.save()
         if ident_stage:
             ident_stage.sources.remove(existing_src)
-' >/dev/null 2>&1 || true
+' >/dev/null 2>&1 || log_warn "Authentik Outpost/SSO synchronization encountered a warning."
   log_success "Authentik SSO Outpost, Proxy/OAuth2 Providers & Cognito federation synchronized with domain '${EFFECTIVE_DOMAIN}'."
 fi
 
@@ -1226,9 +1229,20 @@ git -C "${REPO_ROOT}" update-index --assume-unchanged config/caddy/tls_policy.ca
 
 
 if docker ps --format '{{.Names}}' | grep -qE '^brainsos-(ingress-|net-)?caddy$'; then
+  # The Caddy admin API is disabled (admin off), so config changes require a container
+  # restart. Avoid a second, redundant restart when `up -d` already recreated the
+  # container: every restart briefly refuses connections for signed-in portal users.
+  CADDY_CID_BEFORE="$(docker compose ps -q caddy 2>/dev/null || true)"
+  CADDY_STARTED_BEFORE="$(docker inspect -f '{{.State.StartedAt}}' "${CADDY_CID_BEFORE}" 2>/dev/null || true)"
   docker compose up -d caddy >/dev/null 2>&1 || true
-  docker compose restart caddy >/dev/null 2>&1
-  log_success "Caddy ingress reloaded."
+  CADDY_CID_AFTER="$(docker compose ps -q caddy 2>/dev/null || true)"
+  CADDY_STARTED_AFTER="$(docker inspect -f '{{.State.StartedAt}}' "${CADDY_CID_AFTER}" 2>/dev/null || true)"
+  if [ -n "${CADDY_CID_AFTER}" ] && { [ "${CADDY_CID_BEFORE}" != "${CADDY_CID_AFTER}" ] || [ "${CADDY_STARTED_BEFORE}" != "${CADDY_STARTED_AFTER}" ]; }; then
+    log_success "Caddy ingress recreated with current configuration."
+  else
+    docker compose restart caddy >/dev/null 2>&1
+    log_success "Caddy ingress reloaded."
+  fi
 fi
 
 # Synchronize Caddy root CA certificate into active data directory
@@ -1258,9 +1272,5 @@ echo ""
 # ------------------------------------------------------------------------------
 if [ "${SKIP_URLS}" = false ]; then
   echo ""
-  if [ ${#URLS_ARGS[@]} -gt 0 ]; then
-    "${SCRIPT_DIR}/show-urls.sh" "${URLS_ARGS[@]}"
-  else
-    "${SCRIPT_DIR}/show-urls.sh"
-  fi
+  "${SCRIPT_DIR}/show-urls.sh" ${URLS_ARGS[@]+"${URLS_ARGS[@]}"}
 fi

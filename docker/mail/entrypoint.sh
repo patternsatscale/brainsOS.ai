@@ -184,7 +184,8 @@ TRUSTED_SOGO_RELAY_IP="${TRUSTED_SOGO_RELAY_IP:-172.28.5.10}"
 postconf -e "myhostname = ${PRIMARY_LOCAL_DOMAIN}"
 postconf -e "mydomain = ${PRIMARY_LOCAL_DOMAIN}"
 postconf -e "virtual_mailbox_domains = ${DOMAINS_STR}"
-# Only loopback and the pinned SOGo webmail container IP (SOGo uses Authentik proxy auth without user passwords) may relay without SASL.
+# Pin `mynetworks` strictly to loopback plus the single `/32` SOGo container IP (avoiding a
+# broad Docker subnet prevents any other container on the bridge from abusing Postfix as an open relay).
 postconf -e "mynetworks = 127.0.0.0/8 [::1]/128 ${TRUSTED_SOGO_RELAY_IP}/32"
 postconf -e "smtpd_sender_login_maps = lmdb:/etc/mail-brainsos/sender_login"
 postconf -e "smtpd_sender_restrictions = permit_mynetworks, reject_sender_login_mismatch"
@@ -367,7 +368,8 @@ shutdown() {
     echo "[BRAINSOS-MAIL] Shutting down Postfix and Dovecot..."
     /usr/sbin/postfix stop 2>/dev/null || true
     if [ -f /var/run/dovecot/master.pid ]; then
-        kill -TERM $(cat /var/run/dovecot/master.pid 2>/dev/null) 2>/dev/null || true
+        dovecot_pid="$(cat /var/run/dovecot/master.pid 2>/dev/null || true)"
+        [ -n "${dovecot_pid}" ] && kill -TERM "${dovecot_pid}" 2>/dev/null || true
     fi
     exit 0
 }
@@ -376,7 +378,11 @@ trap shutdown SIGTERM SIGINT
 
 # Keep container alive while monitoring daemons
 while true; do
-    if [ ! -f /var/run/dovecot/master.pid ] || ! kill -0 $(cat /var/run/dovecot/master.pid 2>/dev/null) 2>/dev/null; then
+    dovecot_pid=""
+    if [ -f /var/run/dovecot/master.pid ]; then
+        dovecot_pid="$(cat /var/run/dovecot/master.pid 2>/dev/null || true)"
+    fi
+    if [ -z "${dovecot_pid}" ] || ! kill -0 "${dovecot_pid}" 2>/dev/null; then
         echo "[BRAINSOS-MAIL] Dovecot process died!"
         exit 1
     fi

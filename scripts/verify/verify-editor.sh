@@ -7,34 +7,23 @@
 
 set -euo pipefail
 
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
-fail_check() {
-  log_error "$*"
-  exit 1
-}
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "${REPO_ROOT}" ]; then
-  _check_dir="${SCRIPT_DIR}"
-  while [ "${_check_dir}" != "/" ] && [ -n "${_check_dir}" ]; do
-    if [ -f "${_check_dir}/config/agents.yaml" ] || [ -d "${_check_dir}/.git" ]; then
-      REPO_ROOT="${_check_dir}"
-      break
-    fi
-    _check_dir="$(dirname "${_check_dir}")"
-  done
-  [ -z "${REPO_ROOT}" ] && REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [ -f "${REPO_ROOT}/scripts/lib/common.sh" ]; then
+  # shellcheck source=../lib/common.sh
+  . "${REPO_ROOT}/scripts/lib/common.sh"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+  log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  fail_check() { log_error "$*"; exit 1; }
 fi
 
 cd "${REPO_ROOT}"
@@ -89,12 +78,18 @@ if [ "${CONTAINER_STATUS}" != "running" ]; then
 fi
 log_success "${CONTAINER_NAME} container is running."
 
-log_info "Testing direct port :${CODE_SERVER_PORT} responsiveness..."
-DIRECT_HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${CODE_SERVER_PORT}/" || echo "000")
-if echo "${DIRECT_HTTP_STATUS}" | grep -qE '^(200|302|401)'; then
-  log_success "Direct port :${CODE_SERVER_PORT} responding (HTTP ${DIRECT_HTTP_STATUS})."
+# Direct port check: appliance topologies keep :8443 internal behind Caddy
+HOST_PORT_MAPPED=$(docker port "${CONTAINER_NAME}" 8443 2>/dev/null || true)
+if [ -n "${HOST_PORT_MAPPED}" ]; then
+  log_info "Testing direct port :${CODE_SERVER_PORT} responsiveness..."
+  DIRECT_HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${CODE_SERVER_PORT}/" || echo "000")
+  if printf '%s\n' "${DIRECT_HTTP_STATUS}" | grep -qE '^(200|302|401)'; then
+    log_success "Direct port :${CODE_SERVER_PORT} responding (HTTP ${DIRECT_HTTP_STATUS})."
+  else
+    fail_check "Direct port :${CODE_SERVER_PORT} failed to respond (HTTP ${DIRECT_HTTP_STATUS})."
+  fi
 else
-  fail_check "Direct port :${CODE_SERVER_PORT} failed to respond (HTTP ${DIRECT_HTTP_STATUS})."
+  log_info "Direct port :8443 is not published on host (Caddy-only ingress mode); skipping direct host probe."
 fi
 
 # ------------------------------------------------------------------------------
@@ -117,16 +112,29 @@ else
   log_success "Docker socket (/var/run/docker.sock) is strictly absent from container."
 fi
 
-# Rule 9: Multi-Tenant Isolation - Agent containers cannot reach Operator IDE
+# Rule 9: Multi-Tenant Isolation - Agent containers cannot reach Operator IDE.
+# Use `docker exec` without `-T` (`-T` is only valid for `docker compose exec`)
+# and probe both current and legacy IDE container names with a fail-closed socket check.
 log_info "Verifying multi-tenant isolation: asserting agents cannot connect to Operator IDE..."
 PRIMARY_AGENT=$(docker ps --format '{{.Names}}' | grep '^brainsos-agent-' | head -n 1 || echo "")
 if [ -n "${PRIMARY_AGENT}" ]; then
-  # Probe code-server from inside agent container
-  PROBE_RESULT=$(docker exec -T "${PRIMARY_AGENT}" nc -z -w 2 brainsos-code-server 8443 2>/dev/null && echo "connected" || echo "blocked")
-  if [ "${PROBE_RESULT}" == "blocked" ]; then
+  PROBE_RESULT=$(docker exec "${PRIMARY_AGENT}" python3 -c '
+import socket
+for host in ("brainsos-app-code-server", "brainsos-code-server"):
+    try:
+        with socket.create_connection((host, 8443), timeout=2):
+            print("connected:" + host)
+            raise SystemExit(0)
+    except (OSError, socket.timeout):
+        continue
+print("blocked")
+' 2>/dev/null || echo "probe_error")
+  if [ "${PROBE_RESULT}" = "blocked" ]; then
     log_success "Multi-tenant boundary verified: Agent '${PRIMARY_AGENT}' is strictly blocked from Operator IDE."
+  elif [[ "${PROBE_RESULT}" == connected:* ]]; then
+    fail_check "Security violation: Agent '${PRIMARY_AGENT}' was able to route to ${PROBE_RESULT#connected:}:8443!"
   else
-    fail_check "Security violation: Agent '${PRIMARY_AGENT}' was able to route to brainsos-code-server:8443!"
+    fail_check "Isolation probe failed inside '${PRIMARY_AGENT}' (${PROBE_RESULT}); failing closed."
   fi
 else
   log_warn "No running brainsos-agent-* container found to run agent-side network probe."
@@ -289,15 +297,15 @@ else
   fail_check "Dark theme not configured in /home/coder/.local/share/code-server/User/settings.json!"
 fi
 
-# In-container Agent API DNS reachability check
-log_info "Verifying Operator IDE network reachability to Ingress Gateway Agent APIs..."
+# In-container Gateway API DNS reachability check
+log_info "Verifying Operator IDE network reachability to LiteLLM gateway..."
 AGENT_PROBE=$(docker compose exec -T code-server curl -s -m 5 -o /dev/null -w "%{http_code}" \
-  -H "Authorization: Bearer ${HERMES_API_TERRASTELLA_KEY:-${API_SERVER_KEY:-}}" \
-  "http://api.terrastella.brainsos.local/v1/models" 2>/dev/null || echo "000")
-if echo "${AGENT_PROBE}" | grep -qE '^(200|401|405)'; then
-  log_success "Operator IDE successfully routed to api.terrastella.brainsos.local (HTTP ${AGENT_PROBE})."
+  -H "Authorization: Bearer ${OPERATOR_LITELLM_KEY:-${API_SERVER_KEY:-}}" \
+  "http://litellm:4000/v1/models" 2>/dev/null || echo "000")
+if printf '%s\n' "${AGENT_PROBE}" | grep -qE '^(200|401|403|405)'; then
+  log_success "Operator IDE successfully routed to http://litellm:4000/v1/models (HTTP ${AGENT_PROBE})."
 else
-  log_warn "Operator IDE probe to api.terrastella.brainsos.local returned HTTP ${AGENT_PROBE}."
+  log_warn "Operator IDE probe to http://litellm:4000/v1/models returned HTTP ${AGENT_PROBE}."
 fi
 
 # brainsos-chat CLI check
@@ -341,7 +349,7 @@ fi
 
 # Startup terminal extension verification
 log_info "Verifying brainsos.system-terminal extension..."
-EXTS=$(docker compose exec -T code-server code-server --list-extensions 2>/dev/null || docker compose exec -T code-server code-server --list-extensions 2>/dev/null || echo "")
+EXTS=$(docker compose exec -T code-server code-server --list-extensions 2>/dev/null || echo "")
 if echo "${EXTS}" | grep -q 'brainsos.system-terminal'; then
   log_success "Startup terminal extension (brainsos.system-terminal) verified."
 else

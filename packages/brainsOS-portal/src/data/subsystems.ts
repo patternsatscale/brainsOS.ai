@@ -1,3 +1,10 @@
+/**
+ * Canonical portal subsystem registry.
+ *
+ * Each entry defines the reverse-proxy `route` used in production (when running behind
+ * Caddy/ALB) alongside an inline `previewHtml` snapshot rendered via iframe `srcDoc`
+ * when the portal runs in offline/mock dev mode (`?mock=true`).
+ */
 export interface Subsystem {
   id: string;
   title: string;

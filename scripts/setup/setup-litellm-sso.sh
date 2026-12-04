@@ -11,28 +11,29 @@
 #   Rule 13: Mandatory .env Precondition Gate
 # ==============================================================================
 
+# -e: abort on failure, -u: forbid unset variables, -o pipefail: catch pipeline errors.
 set -euo pipefail
 
-# Visual styling
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
-
-fail_check() {
-  log_error "$*"
-  exit 1
-}
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+_COMMON_LIB="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}/scripts/lib/common.sh"
+if [ -f "${_COMMON_LIB}" ]; then
+  # shellcheck source=../lib/common.sh
+  source "${_COMMON_LIB}"
+  REPO_ROOT="$(brainsos_resolve_repo_root "${SCRIPT_DIR}")"
+else
+  GREEN='\033[0;32m'
+  BLUE='\033[0;34m'
+  YELLOW='\033[1;33m'
+  RED='\033[0;31m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+  log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
+  log_success() { echo -e "${GREEN}[SUCCESS]${NC} $*"; }
+  log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
+  log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+  fail_check()  { log_error "$*"; exit 1; }
+  REPO_ROOT="${BRAINSOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+fi
 cd "${REPO_ROOT}"
 
 ENV_FILE="${BRAINSOS_ENV_FILE:-${REPO_ROOT}/.env}"
@@ -42,6 +43,7 @@ if [ ! -f "${ENV_FILE}" ]; then
   fail_check "Execution precondition failed: No .env file present at ${ENV_FILE}."
 fi
 
+# set -a exports sourced variables so child commands (psql, python3) inherit them.
 set -a
 . "${ENV_FILE}"
 set +a
@@ -108,7 +110,7 @@ log_info "LiteLLM Endpoint:    ${BOLD}${LITELLM_API_BASE}${NC}"
 # ------------------------------------------------------------------------------
 log_info "Step 1: Waiting for LiteLLM control plane gateway to respond..."
 READY=false
-for i in {1..30}; do
+for _ in {1..30}; do
   LITELLM_API_BASE="$(resolve_litellm_api_base)"
   HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 2 --max-time 3 "${LITELLM_API_BASE}/health/liveness" || echo "000")
   if [[ "${HTTP_CODE}" =~ ^(200|401|405)$ ]]; then
@@ -358,17 +360,25 @@ curl -s -X PUT "${LITELLM_API_BASE}/litellm/.well-known/litellm-ui-config" \
   -H "Content-Type: application/json" \
   --data-binary "@${SSO_TMP}" >/dev/null 2>&1 || true
 
-SSO_UPDATE_RES=$(curl -s -X PATCH "${LITELLM_API_BASE}/update/sso_settings" \
+SSO_UPDATE_HTTP_RES=$(curl -s -w "\nHTTP_STATUS:%{http_code}" -X PATCH "${LITELLM_API_BASE}/update/sso_settings" \
   -H "Authorization: Bearer ${LITELLM_MASTER_KEY}" \
   -H "Content-Type: application/json" \
-  --data-binary "@${SSO_TMP}" || echo "")
+  --data-binary "@${SSO_TMP}" || echo "HTTP_STATUS:000")
 rm -f "${SSO_TMP}"
 trap - EXIT
 
+SSO_UPDATE_CODE="${SSO_UPDATE_HTTP_RES##*HTTP_STATUS:}"
+SSO_UPDATE_RES="${SSO_UPDATE_HTTP_RES%$'\n'HTTP_STATUS:*}"
+if [ "${SSO_UPDATE_RES}" = "${SSO_UPDATE_HTTP_RES}" ]; then
+  SSO_UPDATE_RES=""
+fi
+
 if printf '%s' "${SSO_UPDATE_RES}" | python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get("status") == "success" else 1)' 2>/dev/null; then
   log_success "LiteLLM SSO settings & role mappings successfully updated."
+elif [[ "${SSO_UPDATE_CODE}" =~ ^2[0-9][0-9]$ ]]; then
+  log_info "SSO settings applied (HTTP ${SSO_UPDATE_CODE})."
 else
-  log_info "SSO settings applied."
+  log_warn "LiteLLM /update/sso_settings failed (HTTP ${SSO_UPDATE_CODE}): ${SSO_UPDATE_RES:-empty response}"
 fi
 
 # ------------------------------------------------------------------------------

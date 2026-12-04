@@ -1,8 +1,9 @@
-"""LiteLLM Model Catalog Discovery."""
+"""LiteLLM Model Catalog Discovery (stdlib-only HTTP client)."""
+
+from __future__ import annotations
 
 import json
 import os
-import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 
@@ -12,7 +13,7 @@ def fetch_litellm_models(
     api_key: Optional[str] = None,
     timeout: float = 5.0,
 ) -> List[Dict[str, Any]]:
-    """Query LiteLLM /v1/models endpoint."""
+    """Query the OpenAI-compatible LiteLLM ``/v1/models`` catalog endpoint."""
     if base_url is None:
         base_url = os.environ.get("OPENAI_API_BASE", "http://litellm:4000/v1")
     if api_key is None:
@@ -23,8 +24,10 @@ def fetch_litellm_models(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("data", [])
+            # Return the raw OpenAI-style `data` array; callers handle an empty list.
+            return list(data.get("data", []))
     except Exception as e:
+        # Surface connection/decode failures inline as a synthetic row so CLI output stays informative.
         return [{"id": "error", "mode": str(e)}]
 
 
@@ -46,7 +49,8 @@ def format_models(models: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def main():
+def main() -> None:
+    """Fetch registered LiteLLM models and print them as an ANSI list."""
     models = fetch_litellm_models()
     print(format_models(models))
 

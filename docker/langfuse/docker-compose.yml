@@ -1,6 +1,7 @@
 # ==============================================================================
-# brainsOS: Observability Plane (Langfuse v4.58.0 Distributed Stack)
-# High-performance distributed tracing with ClickHouse, Redis, MinIO & Postgres
+# brainsOS: Standalone Local Dev-Only Langfuse Stack (v4.58.0)
+# Used by `make langfuse` / `scripts/setup/setup-langfuse.sh` for standalone
+# tracing. Full platform & appliance deployments use `docker/compose/compose.telemetry.yml`.
 # ==============================================================================
 
 name: brainsos-langfuse
