@@ -52,5 +52,7 @@ general_settings:
   database_url: os.environ/DATABASE_URL
   # Dynamic persistence: saves UI/API-added models in `litellm-db` so they survive container restarts.
   store_model_in_db: true
+  # Capture request/response payloads in LiteLLM Admin Spend Logs (stored in isolated `litellm-db`, Rule 6).
+  store_prompts_in_spend_logs: true
   # Block authenticating to the proxy with host provider env vars; callers must present a virtual or master key.
   disable_env_credential_login: true

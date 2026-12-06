@@ -135,10 +135,79 @@ function scheduleLangfuseSsoClick(
 }
 
 /**
- * Auto-click OpenBao's "Sign in with OIDC Provider" button on `/ui/vault/auth` so
- * operators enter the Secrets Vault seamlessly after Authentik perimeter login.
- * Uses a 60s `sessionStorage` cooldown (`brainsos:openbao-oidc-click-at`) so OIDC
- * misconfigurations never cause an infinite popup/redirect loop.
+ * Open a hidden same-origin iframe to complete OpenBao's OIDC authorization redirect
+ * without triggering Chrome's popup blocker (which silently blocks `window.open()`
+ * when called from a programmatic `.click()` without a direct user gesture).
+ *
+ * When Authentik redirects back to `/ui/vault/auth/<path>/oidc/callback?state=...&code=...`,
+ * we forward the exact `{ source: 'oidc-callback', path, state, code, namespace }` message
+ * to OpenBao's iframe window so OpenBao's native `exchangeOIDC` task finishes sign-in.
+ */
+function openHiddenOidcFrame(
+  vaultWin: Window,
+  authUrl: string,
+  scheduleTimer: ScheduleTimerFn
+): { closed: boolean; close: () => void } {
+  const hiddenFrame = document.createElement('iframe');
+  hiddenFrame.setAttribute('aria-hidden', 'true');
+  hiddenFrame.tabIndex = -1;
+  hiddenFrame.style.cssText = 'position:fixed;width:0;height:0;border:0;opacity:0;pointer-events:none;';
+
+  const handle = {
+    closed: false,
+    close: () => {
+      if (handle.closed) return;
+      handle.closed = true;
+      hiddenFrame.onload = null;
+      hiddenFrame.remove();
+    },
+  };
+
+  hiddenFrame.onload = () => {
+    if (handle.closed) return;
+    try {
+      const loc = hiddenFrame.contentWindow?.location;
+      if (!loc) return;
+      const pathname = loc.pathname || '';
+      if (AUTH_FLOW_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
+        handle.close();
+        return;
+      }
+      if (pathname.includes('/oidc/callback')) {
+        const params = new URLSearchParams(loc.search || '');
+        const state = params.get('state') || '';
+        const code = params.get('code') || '';
+        const namespace = params.get('namespace') || '';
+        const pathMatch = pathname.match(/\/ui\/vault\/auth\/([^/]+)\/oidc\/callback/);
+        const path = pathMatch ? decodeURIComponent(pathMatch[1]) : 'oidc';
+        if (state && code) {
+          vaultWin.postMessage(
+            { source: 'oidc-callback', path, state, code, namespace },
+            vaultWin.origin
+          );
+          scheduleTimer(() => handle.close(), 1500);
+        } else {
+          handle.close();
+        }
+      }
+    } catch (err: unknown) {
+      console.debug('[ViewportFrame] Hidden OpenBao OIDC frame load skipped:', err);
+    }
+  };
+
+  hiddenFrame.src = authUrl;
+  document.body.appendChild(hiddenFrame);
+  // Safety net: close the hidden frame after 15s if OIDC stalls so OpenBao surfaces its normal button.
+  scheduleTimer(() => handle.close(), 15_000);
+  return handle;
+}
+
+/**
+ * Seamlessly complete OpenBao's "Sign in with OIDC Provider" flow on `/ui/vault/auth`
+ * so operators enter the Secrets Vault with zero extra clicks after Authentik login.
+ * Temporarily shims `vaultWin.open("vaultOIDCWindow")` to a hidden same-origin iframe
+ * so Chrome's popup blocker never interrupts automatic sign-in, with a 60s
+ * `sessionStorage` cooldown (`brainsos:openbao-oidc-click-at`) to prevent loops.
  */
 function scheduleOpenBaoOidcClick(
   frameEl: HTMLIFrameElement,
@@ -176,6 +245,25 @@ function scheduleOpenBaoOidcClick(
         if (oidcBtn && !oidcBtn.disabled) {
           curWin.__brainsosOpenBaoOidcClicked = true;
           window.sessionStorage.setItem(guardKey, String(Date.now()));
+          const origOpen = curWin.open.bind(curWin);
+          let restored = false;
+          const restoreOpen = () => {
+            if (restored) return;
+            restored = true;
+            try {
+              curWin.open = origOpen;
+            } catch {
+              // Ignore if iframe navigated away.
+            }
+          };
+          curWin.open = ((url?: string | URL, target?: string, features?: string) => {
+            if (target === 'vaultOIDCWindow' && url) {
+              restoreOpen();
+              return openHiddenOidcFrame(curWin, String(url), scheduleTimer) as unknown as Window;
+            }
+            return origOpen(url, target, features);
+          }) as typeof curWin.open;
+          scheduleTimer(restoreOpen, 5000);
           oidcBtn.click();
           return;
         }
