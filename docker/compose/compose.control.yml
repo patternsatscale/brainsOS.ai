@@ -58,6 +58,7 @@ services:
       - ../../docker/litellm/patches/langfuse_otel.py:/app/.venv/lib/python3.13/site-packages/litellm/integrations/langfuse/langfuse_otel.py:ro
     environment:
       - PORT=4000
+      - NUM_WORKERS=1
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY must be set}
       - DATABASE_URL=postgresql://${LITELLM_DB_USER:-litellm}:${LITELLM_DB_PASSWORD:?LITELLM_DB_PASSWORD must be set}@litellm-db:5432/${LITELLM_DB_NAME:-litellm}
       - STORE_MODEL_IN_DB=True
@@ -135,7 +136,13 @@ services:
       - "no-new-privileges:true"
     environment:
       - LITELLM_UPSTREAM=${LITELLM_UPSTREAM:-litellm-upstream:4000}
-      - LENS_UPSTREAM=${LENS_UPSTREAM:-lens-upstream:4318}
+      # Route write-only OTLP through host control-plane fan-out (#433) -> Lens + Langfuse
+      - LENS_UPSTREAM=${OTLP_FANOUT_UPSTREAM:-host.docker.internal:${BRAINSOS_SYSTEM_API_PORT:-8010}}
+      - OTLP_FANOUT_PATH_PREFIX=${OTLP_FANOUT_PATH_PREFIX:-/api/v1/internal/otlp}
+      # Tenant-scoped Memory MCP bridge (#432) -> host System API (zero secrets in gateway)
+      - MEMORY_BRIDGE_UPSTREAM=${MEMORY_BRIDGE_UPSTREAM:-host.docker.internal:${BRAINSOS_SYSTEM_API_PORT:-8010}}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ../../config/sandbox-gateway:/etc/caddy:ro
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

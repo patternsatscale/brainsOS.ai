@@ -1251,6 +1251,12 @@ if [ -x "${SCRIPT_DIR}/../setup/trust-caddy-ca.sh" ]; then
   "${SCRIPT_DIR}/../setup/trust-caddy-ca.sh" --export-only || log_warn "Could not refresh Caddy root CA certificate."
 fi
 
+# Re-sync OpenBao OIDC now that Caddy is up and caddy_root.crt is exported (Step 5 runs before
+# Caddy starts on a fresh cold-boot, so OIDC discovery can fail there and leave "Invalid role").
+if [ -x "${REPO_ROOT}/scripts/setup/setup-secrets.sh" ]; then
+  "${REPO_ROOT}/scripts/setup/setup-secrets.sh" --sync-oidc || true
+fi
+
 # Reconcile IMDS & WAN egress firewall rules after Caddy/control-plane reloads (#399)
 if [ -x "${REPO_ROOT}/scripts/setup/imds-guard.sh" ]; then
   "${REPO_ROOT}/scripts/setup/imds-guard.sh" --apply || log_warn "IMDS guard reconciliation encountered a warning."

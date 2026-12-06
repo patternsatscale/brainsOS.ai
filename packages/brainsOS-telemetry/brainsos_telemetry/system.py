@@ -81,6 +81,7 @@ from .system_api.jobs import (
 )
 from .system_api.routes_auth import register_auth_routes
 from .system_api.routes_core import register_core_routes
+from .system_api.routes_internal import register_internal_routes
 from .system_api.routes_ops import register_ops_routes
 from .system_api.schemas import ALLOWED_SERVICES as ALLOWED_SERVICES
 from .system_api.security import (
@@ -260,6 +261,7 @@ def create_system_api_app() -> FastAPI:
     register_core_routes(app, ctx)
     register_auth_routes(app, ctx)
     register_ops_routes(app, ctx)
+    register_internal_routes(app, ctx)
     register_terminal_routes(app, ctx)
     return app
 

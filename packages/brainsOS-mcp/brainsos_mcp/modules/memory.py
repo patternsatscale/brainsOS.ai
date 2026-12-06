@@ -6,12 +6,15 @@ import json
 import logging
 import os
 import re
-from typing import TYPE_CHECKING
+import urllib.error
+import urllib.request
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
 
 _MAIL_SESSION_RE = re.compile(r"^mail-([a-z0-9_-]+)-")
+_MAIL_SESSION_TENANT_RE = re.compile(r"^mail-([a-z0-9_]+)-")
 _SAFE_TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _OKF_CATEGORIES = frozenset({"knowledge", "logs", "rules", "research", "notes", "people", "threads"})
 logger = logging.getLogger("brainsos_mcp")
@@ -88,11 +91,17 @@ def _detect_active_hermes_agent(base_root: str, known_agents: list[str]) -> str:
         # 'chat-other-alice-thread-1') cannot misattribute a session to another tenant.
         if not _MAIL_SESSION_RE.match(session_id):
             return ""
-        # Check longest agent IDs first to prevent prefix shadowing ('alice' matching 'alice-bot').
-        for agent in sorted(known_agents, key=len, reverse=True):
-            clean_agent = agent.strip().lower()
-            if clean_agent and session_id.startswith(f"mail-{clean_agent}-"):
-                return agent
+        if known_agents:
+            # Check longest agent IDs first to prevent prefix shadowing ('alice' matching 'alice-bot').
+            for agent in sorted(known_agents, key=len, reverse=True):
+                clean_agent = agent.strip().lower()
+                if clean_agent and session_id.startswith(f"mail-{clean_agent}-"):
+                    return agent
+            return ""
+        # Remote-bridge mode (#432, no local /data/agents mount): extract tenant from mail-<tenant>-...
+        m_tenant = _MAIL_SESSION_TENANT_RE.match(session_id)
+        if m_tenant and _SAFE_TENANT_ID_RE.match(m_tenant.group(1)):
+            return m_tenant.group(1)
     except Exception as exc:
         logger.debug("Unable to infer active Hermes agent from %s: %s", db_path, exc)
     return ""
@@ -229,6 +238,81 @@ def resolve_tenant_memory_target(rel_path: str, agent_id: str = "") -> tuple[str
     return base_root, norm_path
 
 
+def _use_remote_memory_api() -> str:
+    """Return BRAINSOS_MEMORY_API_URL when configured and no local container memory mount exists."""
+    api_url = (os.environ.get("BRAINSOS_MEMORY_API_URL") or "").strip().rstrip("/")
+    if not api_url:
+        return ""
+    explicit_root = (os.environ.get("BRAINSOS_MEMORY_ROOT") or "").strip()
+    if explicit_root and os.path.isdir(explicit_root):
+        return ""
+    if os.path.isdir("/memories") or os.path.isdir("/data/agents"):
+        return ""
+    return api_url
+
+
+def _resolve_remote_tenant_and_path(rel_path: str) -> tuple[str, str]:
+    """Resolve `(agent_id, clean_rel_path)` for the tenant-scoped remote Memory API (#432)."""
+    norm_path = rel_path.strip().replace("\\", "/").lstrip("/")
+    if norm_path.startswith("agents/"):
+        norm_path = norm_path[len("agents/") :].lstrip("/")
+    if norm_path.startswith("memories/"):
+        norm_path = norm_path[len("memories/") :].lstrip("/")
+    if ".." in [seg for seg in norm_path.split("/") if seg]:
+        raise PermissionError(f"Path traversal rejected in memory path: '{rel_path}'")
+
+    pinned = (
+        os.environ.get("BRAINSOS_AGENT_ID")
+        or os.environ.get("AGENT_ID")
+        or os.environ.get("HERMES_AGENT_ID")
+        or os.environ.get("TENANT_ID")
+        or ""
+    ).strip()
+    if pinned:
+        if "/" in norm_path and norm_path.split("/", 1)[0] == pinned:
+            norm_path = norm_path.split("/", 1)[1].lstrip("/")
+        if norm_path.startswith("memories/"):
+            norm_path = norm_path[len("memories/") :].lstrip("/")
+        if not _SAFE_TENANT_ID_RE.match(pinned):
+            raise PermissionError(f"Invalid tenant agent identifier: '{pinned}'.")
+        return pinned, norm_path
+
+    target_agent = _detect_active_hermes_agent("", []) or os.environ.get("DEFAULT_AGENT_ID", "").strip()
+    if not target_agent and "/" in norm_path:
+        first_seg, rest = norm_path.split("/", 1)
+        if first_seg not in _OKF_CATEGORIES and _SAFE_TENANT_ID_RE.match(first_seg):
+            target_agent = first_seg
+            norm_path = rest.lstrip("/")
+    if norm_path.startswith("memories/"):
+        norm_path = norm_path[len("memories/") :].lstrip("/")
+    if not target_agent or not _SAFE_TENANT_ID_RE.match(target_agent):
+        raise ValueError(
+            f"Cannot resolve target tenant agent for remote memory path '{rel_path}'. "
+            "Set BRAINSOS_AGENT_ID or prefix path with '<agent_id>/'."
+        )
+    return target_agent, norm_path
+
+
+def _call_remote_memory_api(api_url: str, action: str, payload: dict[str, Any]) -> str:
+    """POST a tenant-scoped read/write request to the control-plane Memory API (#432)."""
+    token = (os.environ.get("RUNNER_AUTH_TOKEN") or os.environ.get("API_SERVER_KEY") or "").strip()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{api_url}/{action}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        return json.dumps({"success": False, "error": f"Memory bridge HTTP {exc.code}: {err_body}"})
+
+
 def register_memory_tools(mcp: FastMCP) -> list[str]:
     """Register memory plane tools onto the FastMCP server."""
     from brainsos_memory.okf.engine import OKFEngine
@@ -237,6 +321,10 @@ def register_memory_tools(mcp: FastMCP) -> list[str]:
     def read_memory(rel_path: str) -> str:
         """Read OKF note from your agent memory partition (e.g. 'research/topic.md', 'rules/custom.md')."""
         try:
+            remote_url = _use_remote_memory_api()
+            if remote_url:
+                agent_id, clean_path = _resolve_remote_tenant_and_path(rel_path)
+                return _call_remote_memory_api(remote_url, "read", {"agent_id": agent_id, "rel_path": clean_path})
             root_dir, clean_path = resolve_tenant_memory_target(rel_path)
             engine = OKFEngine(root_dir=root_dir)
             note = engine.read_note(clean_path)
@@ -256,6 +344,14 @@ def register_memory_tools(mcp: FastMCP) -> list[str]:
     def write_memory(rel_path: str, content: str, title: str = "") -> str:
         """Write OKF note to your agent memory partition (e.g. 'research/topic.md', 'rules/custom.md')."""
         try:
+            remote_url = _use_remote_memory_api()
+            if remote_url:
+                agent_id, clean_path = _resolve_remote_tenant_and_path(rel_path)
+                return _call_remote_memory_api(
+                    remote_url,
+                    "write",
+                    {"agent_id": agent_id, "rel_path": clean_path, "content": content, "title": title},
+                )
             root_dir, clean_path = resolve_tenant_memory_target(rel_path)
             engine = OKFEngine(root_dir=root_dir)
             note = engine.write_note(rel_path=clean_path, content=content, title=title)

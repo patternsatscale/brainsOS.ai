@@ -50,15 +50,41 @@
 	}
 
 	# Write-only OTLP ingestion: sandboxes may push telemetry spans/logs, never read them back.
+	# In production, OTLP_FANOUT_PATH_PREFIX=/api/v1/internal/otlp routes through the host
+	# control-plane fan-out (#433) to both LiteLLM Lens and Langfuse without putting secrets here.
 	@otlp_ingest {
 		method POST
 		path /v1/traces /v1/logs
 	}
 	handle @otlp_ingest {
+		rewrite * {$OTLP_FANOUT_PATH_PREFIX:}{uri}
 		reverse_proxy {$LENS_UPSTREAM:lens:4318}
 	}
 
 	handle {
 		respond "403 Forbidden: write-only OTLP ingestion only (POST /v1/traces, POST /v1/logs)" 403
+	}
+}
+
+:4319 {
+	log {
+		output stdout
+		format console
+	}
+
+	# Tenant-scoped OKF Memory MCP bridge (#432): allows warm runners to read/write strictly
+	# within their own tenant's /memories partition via the host System API without mounting
+	# shared /data/agents into the container (Rule 9).
+	@memory_bridge {
+		method POST
+		path /read /write
+	}
+	handle @memory_bridge {
+		rewrite * /api/v1/internal/memory{uri}
+		reverse_proxy {$MEMORY_BRIDGE_UPSTREAM:host.docker.internal:8010}
+	}
+
+	handle {
+		respond "403 Forbidden: memory bridge allows only POST /read and POST /write" 403
 	}
 }

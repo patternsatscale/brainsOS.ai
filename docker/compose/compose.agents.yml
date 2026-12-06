@@ -65,12 +65,14 @@ services:
       - HTTPS_PROXY=http://${RUNNER_AUTH_TOKEN:+hermes:${RUNNER_AUTH_TOKEN}@}brainsos-net-egress-proxy:8082
       - NO_PROXY=localhost,127.0.0.1,host.docker.internal,litellm,brainsos-control-litellm,mail-server,brainsos-net-mail-server,lens,brainsos-lens,brainsos-telemetry-lens
       - no_proxy=localhost,127.0.0.1,host.docker.internal,litellm,brainsos-control-litellm,mail-server,brainsos-net-mail-server,lens,brainsos-lens,brainsos-telemetry-lens
-      # Write-only LiteLLM Lens OTLP observability (LANGFUSE_SECRET_KEY stripped per #400)
+      # Write-only OTLP observability via sandbox-gateway fan-out -> Lens + Langfuse (#400 / #433)
       - BRAINSOS_TELEMETRY_BACKEND=lens
       - LANGFUSE_ENABLED=false
       - LENS_ENABLED=${LENS_ENABLED:-true}
-      - LENS_OTLP_ENDPOINT=${LENS_OTLP_ENDPOINT:-http://lens:4318/v1/traces}
+      - LENS_OTLP_ENDPOINT=${LENS_OTLP_ENDPOINT:-http://sandbox-gateway:4318/v1/traces}
       - LITELLM_TRACING_KEY=${LITELLM_TRACING_KEY:-}
+      # Tenant-scoped OKF Memory MCP bridge (#432, Rule 9: zero shared /data/agents mount)
+      - BRAINSOS_MEMORY_API_URL=${BRAINSOS_MEMORY_API_URL:-http://sandbox-gateway:4319}
       # Tool Egress Proxy CA bundle trust (NODE_EXTRA_CA_CERTS makes Node/npm/npx trust mitmproxy's CA)
       - SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
       - REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
