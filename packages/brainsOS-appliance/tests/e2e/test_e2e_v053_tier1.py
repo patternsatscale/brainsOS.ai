@@ -204,9 +204,9 @@ def _call_compute_owner_claim(mod, fqdn: str, zone_id: str, instance_id: str, se
 def test_f3_01_compute_owner_claim_is_keyed_by_ddns_owner_secret(monkeypatch):
     mod = load_module_from_path("sync_ddns_f3_1", REPO_ROOT / "scripts" / "control" / "sync-route53-ddns.py")
     monkeypatch.setenv("BRAINSOS_DDNS_OWNER_SECRET", "a" * 64)
-    c1 = _call_compute_owner_claim(mod, "alice.brainsos.ai", "Z1234567890", "i-0123456789abcdef0", "a" * 64)
+    c1 = _call_compute_owner_claim(mod, "alice.example.com", "Z1234567890", "i-0123456789abcdef0", "a" * 64)
     monkeypatch.setenv("BRAINSOS_DDNS_OWNER_SECRET", "b" * 64)
-    c2 = _call_compute_owner_claim(mod, "alice.brainsos.ai", "Z1234567890", "i-0123456789abcdef0", "b" * 64)
+    c2 = _call_compute_owner_claim(mod, "alice.example.com", "Z1234567890", "i-0123456789abcdef0", "b" * 64)
     assert len(c1) >= 32
     assert c1 != c2, "compute_owner_claim must depend on BRAINSOS_DDNS_OWNER_SECRET, not only public metadata"
 
@@ -215,7 +215,7 @@ def test_f3_02_compute_owner_claim_fails_closed_without_secret(monkeypatch):
     mod = load_module_from_path("sync_ddns_f3_2", REPO_ROOT / "scripts" / "control" / "sync-route53-ddns.py")
     monkeypatch.delenv("BRAINSOS_DDNS_OWNER_SECRET", raising=False)
     try:
-        claim = _call_compute_owner_claim(mod, "alice.brainsos.ai", "Z1234567890", "i-0123456789abcdef0", "")
+        claim = _call_compute_owner_claim(mod, "alice.example.com", "Z1234567890", "i-0123456789abcdef0", "")
     except (ValueError, RuntimeError):
         return
     assert claim == "", "Without BRAINSOS_DDNS_OWNER_SECRET, compute_owner_claim must fail closed (raise or return '')"
@@ -254,7 +254,7 @@ def test_f3_03_sync_route53_overwrites_legacy_instance_id_txt_without_fallback(m
     client = _FakeR53()
     res = mod.sync_route53_record(
         route53_client=client,
-        domain="alice.brainsos.ai",
+        domain="alice.example.com",
         ip="5.6.7.8",
         zone_id="Z1234567890",
         instance_id="i-0123456789abcdef0",
@@ -374,8 +374,8 @@ def test_f4_04_breakglass_auto_disables_after_wizard_setup(isolated_repo, system
         json={
             "bootstrap_token": "i-01112223334445556",
             "unit_name": "Hardened Box",
-            "local_domain": "alice.brainsos.ai",
-            "url": "alice.brainsos.ai",
+            "local_domain": "alice.example.com",
+            "url": "alice.example.com",
             "superuser_username": "alice",
             "superuser_password": "StrongPassword!99",
             "tls_mode": "internal",

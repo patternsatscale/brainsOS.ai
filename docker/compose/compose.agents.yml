@@ -71,10 +71,11 @@ services:
       - LENS_ENABLED=${LENS_ENABLED:-true}
       - LENS_OTLP_ENDPOINT=${LENS_OTLP_ENDPOINT:-http://lens:4318/v1/traces}
       - LITELLM_TRACING_KEY=${LITELLM_TRACING_KEY:-}
-      # Tool Egress Proxy CA bundle trust
+      # Tool Egress Proxy CA bundle trust (NODE_EXTRA_CA_CERTS makes Node/npm/npx trust mitmproxy's CA)
       - SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
       - REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
       - CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+      - NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
       # Safe roots & verifier suppression (Ticket #295)
       - HERMES_WRITE_SAFE_ROOT=/opt/data:/tmp:/workspace:/memories
       - HERMES_FILE_MUTATION_VERIFIER=false

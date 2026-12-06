@@ -134,6 +134,62 @@ function scheduleLangfuseSsoClick(
   scheduleTimer(tryClickSso, 200);
 }
 
+/**
+ * Auto-click OpenBao's "Sign in with OIDC Provider" button on `/ui/vault/auth` so
+ * operators enter the Secrets Vault seamlessly after Authentik perimeter login.
+ * Uses a 60s `sessionStorage` cooldown (`brainsos:openbao-oidc-click-at`) so OIDC
+ * misconfigurations never cause an infinite popup/redirect loop.
+ */
+function scheduleOpenBaoOidcClick(
+  frameEl: HTMLIFrameElement,
+  key: string,
+  iframeSearch: string,
+  scheduleTimer: ScheduleTimerFn
+): void {
+  const win = frameEl.contentWindow as (Window & { __brainsosOpenBaoOidcClicked?: boolean }) | null;
+  const doc = frameEl.contentDocument;
+  if (!doc || !win || (key !== 'secrets' && key !== 'vault') || iframeSearch.includes('error') || win.__brainsosOpenBaoOidcClicked) {
+    return;
+  }
+
+  const guardKey = 'brainsos:openbao-oidc-click-at';
+  const lastClick = Number(window.sessionStorage.getItem(guardKey) || '0');
+  if (Date.now() - lastClick < 60_000) {
+    return;
+  }
+
+  let tries = 0;
+  const tryClickOidc = () => {
+    if (!frameEl.isConnected) return;
+    tries += 1;
+    try {
+      const curDoc = frameEl.contentDocument || doc;
+      const curWin = (frameEl.contentWindow as (Window & { __brainsosOpenBaoOidcClicked?: boolean }) | null) || win;
+      const curPath = curWin?.location?.pathname || '';
+      const curSearch = curWin?.location?.search || '';
+      if (curSearch.includes('error') || curWin?.__brainsosOpenBaoOidcClicked) {
+        return;
+      }
+      if (curPath.startsWith('/ui/vault/auth')) {
+        const btns = Array.from(curDoc.querySelectorAll('button')) as HTMLButtonElement[];
+        const oidcBtn = btns.find((b) => /Sign in with OIDC/i.test(b.textContent || ''));
+        if (oidcBtn && !oidcBtn.disabled) {
+          curWin.__brainsosOpenBaoOidcClicked = true;
+          window.sessionStorage.setItem(guardKey, String(Date.now()));
+          oidcBtn.click();
+          return;
+        }
+      }
+      if (tries < 30) {
+        scheduleTimer(tryClickOidc, 200);
+      }
+    } catch (err: unknown) {
+      console.debug('[ViewportFrame] OpenBao OIDC poll interrupted:', err);
+    }
+  };
+  scheduleTimer(tryClickOidc, 250);
+}
+
 /** Apply obsidian dark-mode root classes and color-scheme hints to same-origin child iframes. */
 function applyIframeDarkTheme(doc: Document): void {
   doc.documentElement.classList.add('dark');
@@ -449,6 +505,7 @@ export const ViewportFrame: React.FC<ViewportFrameProps> = ({
                   }
                   const iframeSearch = win?.location?.search || '';
                   scheduleLangfuseSsoClick(frameEl, key, iframeSearch, scheduleTimer);
+                  scheduleOpenBaoOidcClick(frameEl, key, iframeSearch, scheduleTimer);
                   if (doc) {
                     applyIframeDarkTheme(doc);
                   }

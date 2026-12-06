@@ -1267,8 +1267,8 @@ class TestTier4RC3Scenarios:
             "/api/v1/system/setup",
             json={
                 "bootstrap_token": "i-0scenario01rc30001",
-                "local_domain": "alice.brainsos.ai",
-                "url": "alice.brainsos.ai",
+                "local_domain": "alice.example.com",
+                "url": "alice.example.com",
                 "superuser_username": "alice",
                 "superuser_password": "StrongPassword!99",
                 "tls_mode": "internal",

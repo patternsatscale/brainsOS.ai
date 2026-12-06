@@ -152,20 +152,20 @@ def test_f2_b5_caddy_no_alb_oidc_matcher_complements_cidr_scoped_has_alb_oidc():
 def test_f3_b1_compute_owner_claim_handles_empty_instance_id(monkeypatch):
     mod = load_module_from_path("sync_ddns_f3_b1", REPO_ROOT / "scripts" / "control" / "sync-route53-ddns.py")
     monkeypatch.setenv("BRAINSOS_DDNS_OWNER_SECRET", "d" * 64)
-    c_empty = mod.compute_owner_claim("alice.brainsos.ai", "Z1234567890", "")
-    c_with_id = mod.compute_owner_claim("alice.brainsos.ai", "Z1234567890", "i-0abc123")
+    c_empty = mod.compute_owner_claim("alice.example.com", "Z1234567890", "")
+    c_with_id = mod.compute_owner_claim("alice.example.com", "Z1234567890", "i-0abc123")
     assert len(c_empty) >= 32
     assert c_empty == c_with_id
     monkeypatch.delenv("BRAINSOS_DDNS_OWNER_SECRET", raising=False)
     with pytest.raises(ValueError):
-        mod.compute_owner_claim("alice.brainsos.ai", "Z1234567890", "")
+        mod.compute_owner_claim("alice.example.com", "Z1234567890", "")
 
 
 def test_f3_b2_compute_owner_claim_normalizes_fqdn_case_and_zone_prefix(monkeypatch):
     mod = load_module_from_path("sync_ddns_f3_b2", REPO_ROOT / "scripts" / "control" / "sync-route53-ddns.py")
     monkeypatch.setenv("BRAINSOS_DDNS_OWNER_SECRET", "e" * 64)
-    c1 = mod.compute_owner_claim("Alice.BrainsOS.ai.", "/hostedzone/Z1234567890/", "i-0123456789abcdef0")
-    c2 = mod.compute_owner_claim("https://alice.brainsos.ai/path", "Z1234567890", "i-0123456789abcdef0")
+    c1 = mod.compute_owner_claim("Alice.Example.com.", "/hostedzone/Z1234567890/", "i-0123456789abcdef0")
+    c2 = mod.compute_owner_claim("https://alice.example.com/path", "Z1234567890", "i-0123456789abcdef0")
     assert c1 == c2 and len(c1) >= 32
 
 
@@ -220,7 +220,7 @@ def test_f3_b4_sync_route53_rejects_mismatched_hmac_claim_without_force(monkeypa
     with pytest.raises(PermissionError):
         mod.sync_route53_record(
             route53_client=_FakeR53(),
-            domain="alice.brainsos.ai",
+            domain="alice.example.com",
             ip="1.2.3.4",
             zone_id="Z1234567890",
             instance_id="i-0123456789abcdef0",
@@ -252,7 +252,7 @@ def test_f3_b5_sync_route53_overwrites_even_when_legacy_instance_id_matches_noth
     c = _FakeR53()
     res = mod.sync_route53_record(
         route53_client=c,
-        domain="alice.brainsos.ai",
+        domain="alice.example.com",
         ip="1.2.3.4",
         zone_id="Z1234567890",
         instance_id="i-0123456789abcdef0",
@@ -334,8 +334,8 @@ def test_f4_b5_setup_explicit_breakglass_true_preserved_when_admin_requests(isol
         "/api/v1/system/setup",
         json={
             "bootstrap_token": "i-01112223334445556",
-            "local_domain": "alice.brainsos.ai",
-            "url": "alice.brainsos.ai",
+            "local_domain": "alice.example.com",
+            "url": "alice.example.com",
             "superuser_username": "alice",
             "superuser_password": "StrongPassword!99",
             "tls_mode": "internal",

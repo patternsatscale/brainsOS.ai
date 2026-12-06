@@ -942,8 +942,8 @@ def test_prewizard_redaction_status_and_identity_expose_only_4_keys(tmp_path, mo
         "BRAINSOS_STAGE=test\n"
         "BRAINSOS_WIZARD_COMPLETED=false\n"
         "BRAINSOS_UNIT_NAME=My Unit\n"
-        "BRAINSOS_URL=alice.brainsos.ai\n"
-        "BRAINSOS_LOCAL_DOMAIN=alice.brainsos.ai\n"
+        "BRAINSOS_URL=alice.example.com\n"
+        "BRAINSOS_LOCAL_DOMAIN=alice.example.com\n"
         "BRAINSOS_TLS_MODE=acme\n"
         "BRAINSOS_ADMIN_EMAIL=secret-admin@example.com\n"
         "BRAINSOS_USER_SUB=sub-secret-123\n"
@@ -966,7 +966,7 @@ def test_prewizard_redaction_status_and_identity_expose_only_4_keys(tmp_path, mo
             assert set(data.keys()) == {"firstboot_wizard_completed", "unit_name", "url", "tls_mode"}
             assert data["firstboot_wizard_completed"] is False
             assert data["unit_name"] == "My Unit"
-            assert data["url"] == "alice.brainsos.ai"
+            assert data["url"] == "alice.example.com"
             assert data["tls_mode"] == "acme"
             for forbidden_key in (
                 "os",
@@ -991,8 +991,8 @@ def test_firstboot_session_lockout_and_cookie_enables_pre_sso_polling(tmp_path, 
     (tmp_path / ".env").write_text(
         "BRAINSOS_STAGE=test\n"
         "BRAINSOS_WIZARD_COMPLETED=false\n"
-        "BRAINSOS_LOCAL_DOMAIN=alice.brainsos.ai\n"
-        "BRAINSOS_URL=alice.brainsos.ai\n"
+        "BRAINSOS_LOCAL_DOMAIN=alice.example.com\n"
+        "BRAINSOS_URL=alice.example.com\n"
         f"BRAINSOS_BOOTSTRAP_TOKEN={boot_tok}\n",
         encoding="utf-8",
     )
@@ -1074,7 +1074,7 @@ def test_dismiss_only_and_post_wizard_disable_bootstrap_and_enforce_viewer_rbac(
         "BRAINSOS_WIZARD_COMPLETED=false\n"
         "BRAINSOS_BREAKGLASS_ENABLED=true\n"
         "BRAINSOS_SUPERUSER_USERNAME=alice\n"
-        "BRAINSOS_DOMAIN=alice.brainsos.ai\n"
+        "BRAINSOS_DOMAIN=alice.example.com\n"
         f"BRAINSOS_BOOTSTRAP_TOKEN={boot_tok}\n"
         "BRAINSOS_INSTANCE_ID=i-09998887776665554\n",
         encoding="utf-8",
@@ -1153,7 +1153,7 @@ def test_is_authorized_admin_and_me_fail_closed_when_groups_missing_in_prod(tmp_
         "BRAINSOS_STAGE=production\n"
         "BRAINSOS_WIZARD_COMPLETED=true\n"
         "BRAINSOS_SUPERUSER_USERNAME=alice\n"
-        "BRAINSOS_DOMAIN=alice.brainsos.ai\n",
+        "BRAINSOS_DOMAIN=alice.example.com\n",
         encoding="utf-8",
     )
     (tmp_path / ".brainsos-wizard-completed").write_text("2026-11-27T00:00:00Z\n", encoding="utf-8")
@@ -1201,8 +1201,8 @@ def test_firstboot_session_x_real_ip_spoofing_cannot_bypass_lockout(tmp_path, mo
     (tmp_path / ".env").write_text(
         "BRAINSOS_STAGE=test\n"
         "BRAINSOS_WIZARD_COMPLETED=false\n"
-        "BRAINSOS_LOCAL_DOMAIN=alice.brainsos.ai\n"
-        "BRAINSOS_URL=alice.brainsos.ai\n"
+        "BRAINSOS_LOCAL_DOMAIN=alice.example.com\n"
+        "BRAINSOS_URL=alice.example.com\n"
         f"BRAINSOS_BOOTSTRAP_TOKEN={boot_tok}\n",
         encoding="utf-8",
     )

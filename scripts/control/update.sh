@@ -1058,6 +1058,28 @@ if [ -n "${TARGET_SERVICE}" ]; then
     fi
   fi
 
+  # Verify a candidate LiteLLM image tag is actually published on GHCR before persisting
+  # it to .env. BerriAI often cuts GitHub Releases before the multi-arch `litellm-database`
+  # container finishes building (or publishes under `<tag>-stable`), so blindly writing
+  # the GitHub tag causes `docker compose pull` to fail with manifest-not-found.
+  resolve_published_litellm_tag() {
+    local candidate="$1"
+    local repo_image="ghcr.io/berriai/litellm-database"
+    if ! command -v docker >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+    if docker manifest inspect "${repo_image}:${candidate}" >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+    if [[ "${candidate}" != *-stable ]] && docker manifest inspect "${repo_image}:${candidate}-stable" >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}-stable"
+      return 0
+    fi
+    return 1
+  }
+
   # Apply or reset version override in .env
   if [ "${RESET_VERSION}" = true ] && [ -n "${OVERRIDE_VAR}" ]; then
     if [ "${DRY_RUN}" = true ]; then
@@ -1079,9 +1101,19 @@ if [ -n "${TARGET_SERVICE}" ]; then
     if [ "${DRY_RUN}" = true ]; then
       log_info "[DRY-RUN] Would set ${OVERRIDE_VAR}=${TAG_VAL} in .env"
     else
-      log_info "Persisting ${OVERRIDE_VAR}=${TAG_VAL} in .env..."
-      "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "${OVERRIDE_VAR}=${TAG_VAL}"
-      set -a; . "${REPO_ROOT}/.env"; set +a
+      if [ "${OVERRIDE_VAR}" = "LITELLM_IMAGE_TAG" ]; then
+        if VERIFIED_TAG="$(resolve_published_litellm_tag "${TAG_VAL}")"; then
+          TAG_VAL="${VERIFIED_TAG}"
+        else
+          log_warn "LiteLLM image ghcr.io/berriai/litellm-database:${TAG_VAL} is not yet published on GHCR; keeping current LITELLM_IMAGE_TAG (${LITELLM_IMAGE_TAG:-v1.109.1})."
+          TAG_VAL=""
+        fi
+      fi
+      if [ -n "${TAG_VAL}" ]; then
+        log_info "Persisting ${OVERRIDE_VAR}=${TAG_VAL} in .env..."
+        "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "${OVERRIDE_VAR}=${TAG_VAL}"
+        set -a; . "${REPO_ROOT}/.env"; set +a
+      fi
     fi
   fi
 else
@@ -1091,7 +1123,7 @@ else
     local env_var="$2"
     local current_val="$3"
     local prefix_v="$4"
-    local latest_ver tag_val
+    local latest_ver tag_val verified_tag
     latest_ver="$(resolve_latest_github_release "${repo}")"
     [ -z "${latest_ver}" ] && return 0
     if [ "${prefix_v}" = "true" ]; then
@@ -1102,14 +1134,27 @@ else
     fi
     if [ "${DRY_RUN}" = true ]; then
       log_info "[DRY-RUN] Would set ${env_var}=${tag_val} in .env"
-    elif [ "${current_val}" != "${tag_val}" ]; then
-      log_info "Updating ${env_var}=${tag_val} in .env..."
-      "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "${env_var}=${tag_val}"
-      set -a; . "${REPO_ROOT}/.env"; set +a
+    else
+      if [ "${env_var}" = "LITELLM_IMAGE_TAG" ] && command -v docker >/dev/null 2>&1; then
+        if docker manifest inspect "ghcr.io/berriai/litellm-database:${tag_val}" >/dev/null 2>&1; then
+          verified_tag="${tag_val}"
+        elif [[ "${tag_val}" != *-stable ]] && docker manifest inspect "ghcr.io/berriai/litellm-database:${tag_val}-stable" >/dev/null 2>&1; then
+          verified_tag="${tag_val}-stable"
+        else
+          log_warn "LiteLLM image ghcr.io/berriai/litellm-database:${tag_val} is not yet published on GHCR; keeping ${current_val}."
+          return 0
+        fi
+        tag_val="${verified_tag}"
+      fi
+      if [ "${current_val}" != "${tag_val}" ]; then
+        log_info "Updating ${env_var}=${tag_val} in .env..."
+        "${ENV_UPSERT}" --file "${REPO_ROOT}/.env" "${env_var}=${tag_val}"
+        set -a; . "${REPO_ROOT}/.env"; set +a
+      fi
     fi
   }
 
-  sync_service_version_env "berriai/litellm" "LITELLM_IMAGE_TAG" "${LITELLM_IMAGE_TAG:-v1.105.0}" "true"
+  sync_service_version_env "berriai/litellm" "LITELLM_IMAGE_TAG" "${LITELLM_IMAGE_TAG:-v1.109.1}" "true"
   sync_service_version_env "langfuse/langfuse" "LANGFUSE_IMAGE_TAG" "${LANGFUSE_IMAGE_TAG:-4.58.0}" "false"
   sync_service_version_env "coder/code-server" "CODE_SERVER_IMAGE_TAG" "${CODE_SERVER_IMAGE_TAG:-}" "false"
 fi
